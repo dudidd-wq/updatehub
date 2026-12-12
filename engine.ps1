@@ -669,7 +669,8 @@ function Get-MachineInfo {
 function Get-DeviceInventory {
     $devs = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue)
     $keys = @('DEVPKEY_Device_HardwareIds', 'DEVPKEY_Device_DriverVersion', 'DEVPKEY_Device_DriverProvider',
-              'DEVPKEY_Device_MatchingDeviceId', 'DEVPKEY_Device_ProblemCode', 'DEVPKEY_Device_DriverInfPath', 'DEVPKEY_Device_CompatibleIds')
+              'DEVPKEY_Device_MatchingDeviceId', 'DEVPKEY_Device_ProblemCode', 'DEVPKEY_Device_DriverInfPath', 'DEVPKEY_Device_CompatibleIds',
+              'DEVPKEY_Device_DriverDate')
     $byId = @{}
     foreach ($pr in @($devs | Get-PnpDeviceProperty -KeyName $keys -ErrorAction SilentlyContinue)) {
         if (-not $byId.ContainsKey($pr.InstanceId)) { $byId[$pr.InstanceId] = @{} }
@@ -688,6 +689,7 @@ function Get-DeviceInventory {
             HardwareIds   = @($pp['DEVPKEY_Device_HardwareIds'] | Where-Object { $_ })
             CompatibleIds = @($pp['DEVPKEY_Device_CompatibleIds'] | Where-Object { $_ })
             DriverVersion = [string]$pp['DEVPKEY_Device_DriverVersion']
+            DriverDate    = $pp['DEVPKEY_Device_DriverDate']
             Provider      = [string]$pp['DEVPKEY_Device_DriverProvider']
             MatchingId    = [string]$pp['DEVPKEY_Device_MatchingDeviceId']
             Problem       = $prob
@@ -709,22 +711,26 @@ function Search-Catalog([string]$Query) {
     if ($script:CatCache.ContainsKey($Query)) { return ,$script:CatCache[$Query] }
     $rows = New-Object System.Collections.ArrayList
     $html = $null
-    for ($try = 1; $try -le 2 -and -not $html; $try++) {
+    for ($try = 1; $try -le 3 -and -not $html; $try++) {
         try {
             $r = Invoke-Http ($script:CatBase + '/Search.aspx?q=' + [uri]::EscapeDataString($Query)) 'drivers'
-            $html = $r.Content
-            $script:CatFailures = 0
+            $c = [string]$r.Content
+            # Only a result table or the "no results" banner counts as an answer. Anything else (an error or block
+            # page, a throttling page) is retried, and its title goes to the log so the cause can be seen.
+            if ($c -match 'updateMatches' -or $c -match 'noResultText') { $html = $c }
+            else {
+                $title = ([regex]::Match($c, '(?is)<title>\s*(.*?)\s*</title>').Groups[1].Value -replace '\s+', ' ')
+                Write-Ev 3 'drivers' ("ניסיון {0}: הקטלוג החזיר דף לא צפוי (HTTP {1}, '{2}', {3:N0} בתים)" -f $try, [int]$r.StatusCode, $title, $c.Length) 'warn'
+                Start-Sleep -Seconds (5 * $try)
+            }
         } catch {
             Write-Ev 3 'drivers' ("ניסיון $try נכשל: " + $_.Exception.Message) 'warn'
-            Start-Sleep -Seconds (2 * $try)
+            Start-Sleep -Seconds (5 * $try)
         }
     }
+    # Counted only here: a success resets it, so three failed lookups IN A ROW stop the provider with one clear message.
     if (-not $html) { $script:CatFailures++; $script:CatLastFailed = $true; return ,$rows }
-    if ($html -notmatch 'updateMatches' -and $html -notmatch 'noResultText') {
-        # Neither a result table nor the "no results" banner: proxy page, outage, or a catalog redesign.
-        Write-Ev 2 'drivers' 'הקטלוג החזיר דף לא צפוי (לא טבלת תוצאות ולא "אין תוצאות")' 'warn'
-        $script:CatFailures++; $script:CatLastFailed = $true; return ,$rows
-    }
+    $script:CatFailures = 0
     $rowRx  = [regex]'(?s)<tr id="([0-9a-fA-F-]{36})_R\d+">(.*?)</tr>'
     $cellRx = [regex]'(?s)_C(\d+)_R\d+"[^>]*>(.*?)</td>'
     foreach ($m in $rowRx.Matches($html)) {
@@ -1055,11 +1061,19 @@ function Invoke-WuaJob([string]$Kind, $Obj, $It, [string]$Title, [int]$TimeoutMi
     return $r
 }
 
+# The version Windows Update offers for a driver. The WUA driver interface has no version property (only DriverVerDate),
+# so it is read from the title: "Intel Corporation Driver Update (3.5.0.1611)" or "Intel - System - 10.1.57.6".
+function Get-WuDriverVersion($U) {
+    $m = [regex]::Match([string]$U.Title, '(\d+(?:\.\d+){1,3})\)?\s*$')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ''
+}
+
 # Returns $null when a WU driver may be installed, otherwise @{Status; Reason}.
 function Test-WuDriverSafe($U) {
     if (-not $script:Devices) { $script:Devices = Get-DeviceInventory }
     $hw = [string]$U.DriverHardwareID
-    $offer = [string]$U.DriverVerVersion
+    $offer = Get-WuDriverVersion $U
     $targets = @($script:Devices | Where-Object { ($_.HardwareIds -contains $hw) -or ($_.CompatibleIds -contains $hw) })   # -contains is case-insensitive
     $exRx = [string](Get-Setting 'excludeDevices')
     if ($exRx -and (@($targets | Where-Object { $_.Name -match $exRx }).Count -gt 0 -or [string]$U.DriverModel -match $exRx)) {
@@ -1071,8 +1085,16 @@ function Test-WuDriverSafe($U) {
     if ([string]$U.DriverClass -eq 'Extension') { return $null }
     foreach ($t in $targets) {
         if (-not $t.DriverVersion) { continue }
-        $cmp = Compare-Ver $offer $t.DriverVersion
-        if ($null -eq $cmp) { return @{ Status = 'skipped'; Reason = "לא ניתן להשוות $offer לגרסה המותקנת $($t.DriverVersion) — לא יותקן" } }
+        $cmp = $null; if ($offer) { $cmp = Compare-Ver $offer $t.DriverVersion }
+        if ($null -eq $cmp) {
+            # No version in the title: fall back to the driver dates (Windows Update's own ranking also weighs the date).
+            $offDate = $null; $insDate = $null
+            try { $offDate = [datetime]$U.DriverVerDate } catch { }
+            try { $insDate = [datetime]$t.DriverDate } catch { }
+            if (-not $offDate -or -not $insDate) { return @{ Status = 'skipped'; Reason = "לא ניתן להשוות לגרסה המותקנת $($t.DriverVersion) (אין גרסה או תאריך) — לא יותקן" } }
+            if ($offDate.Date -le $insDate.Date) { return @{ Status = 'current'; Reason = "הדרייבר המותקן ($($t.DriverVersion), {0:d}) אינו ישן מהמוצע ({1:d}) — לא יותקן" -f $insDate, $offDate } }
+            continue
+        }
         if ($cmp -le 0) { return @{ Status = 'current'; Reason = "מותקנת כבר גרסה $($t.DriverVersion) (זהה או חדשה מ-$offer) — לא יותקן" } }
     }
     if ($targets.Count -eq 0) { Write-Ev 3 'windowsupdate' ("$hw לא נמצא ברשימת הרכיבים — ההתאמה נשארת של Windows Update") }
@@ -1116,7 +1138,7 @@ function Run-WindowsUpdate($P) {
         Test-Cancel
         $isDrv = ($u.Type -eq 2)
         $avail = ''
-        if ($isDrv) { $avail = [string]$u.DriverVerVersion } elseif ($u.KBArticleIDs.Count -gt 0) { $avail = 'KB' + (@($u.KBArticleIDs) -join ',KB') }
+        if ($isDrv) { $avail = Get-WuDriverVersion $u } elseif ($u.KBArticleIDs.Count -gt 0) { $avail = 'KB' + (@($u.KBArticleIDs) -join ',KB') }
         $kind = 'עדכון'; if ($isDrv) { $kind = 'דרייבר' }; if ($u.BrowseOnly) { $kind += ' אופציונלי' }
         $it = Add-Entry $P $u.Title ("Windows Update · $kind") '' $avail 'available'
         $cats = @($u.Categories | ForEach-Object { $_.Name }) -join ', '
