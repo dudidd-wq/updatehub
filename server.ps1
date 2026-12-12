@@ -19,7 +19,7 @@
 #>
 param([int]$Port = 0, [switch]$Uninstall)
 
-$ServerVersion = '1.6'
+$ServerVersion = '1.7'
 $ErrorActionPreference = 'Continue'
 $AppDir = $PSScriptRoot
 

@@ -50,7 +50,7 @@ $script:SysDrive   = [IO.Path]::GetPathRoot($script:Sys32).TrimEnd('\')
 $pfRoot = [Environment]::GetFolderPath('ProgramFiles')
 $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
     $_ -and ($_.StartsWith($pfRoot, [StringComparison]::OrdinalIgnoreCase) -or $_.StartsWith($script:Sys32, [StringComparison]::OrdinalIgnoreCase)) }) -join ';')
-$script:AppVersion = '1.6'
+$script:AppVersion = '1.7'
 $script:UA         = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) UpdateHub/' + $script:AppVersion
 $script:MuService  = '7971f918-a847-4430-9279-4a52d1efe18d'   # Microsoft Update service ID
 $script:CatBase    = 'https://www.catalog.update.microsoft.com'
@@ -706,6 +706,10 @@ $script:CatCache = @{}; $script:CatFailures = 0
 
 # $script:CatLastFailed tells "the lookup failed" apart from "the catalog has nothing for this ID".
 $script:CatLastFailed = $false
+# The catalog starts answering with an empty page after ~20 quick searches from one address (seen in a real run),
+# so searches are spaced out, and an empty page is retried after a long pause instead of a short one.
+$script:CatClock = $null
+function Wait-Cancellable([int]$Seconds) { for ($i = 0; $i -lt $Seconds; $i++) { Test-Cancel; Start-Sleep -Seconds 1 } }
 function Search-Catalog([string]$Query) {
     $script:CatLastFailed = $false
     if ($script:CatCache.ContainsKey($Query)) { return ,$script:CatCache[$Query] }
@@ -713,25 +717,28 @@ function Search-Catalog([string]$Query) {
     $html = $null
     for ($try = 1; $try -le 3 -and -not $html; $try++) {
         try {
+            if ($script:CatClock -and $script:CatClock.ElapsedMilliseconds -lt 1500) { Start-Sleep -Milliseconds (1500 - $script:CatClock.ElapsedMilliseconds) }
             $r = Invoke-Http ($script:CatBase + '/Search.aspx?q=' + [uri]::EscapeDataString($Query)) 'drivers'
+            $script:CatClock = [Diagnostics.Stopwatch]::StartNew()
             $c = [string]$r.Content
             # Only a result table or the "no results" banner counts as an answer. Anything else (an error or block
             # page, a throttling page) is retried, and its title goes to the log so the cause can be seen.
             if ($c -match 'updateMatches' -or $c -match 'noResultText') { $html = $c }
             else {
                 $title = ([regex]::Match($c, '(?is)<title>\s*(.*?)\s*</title>').Groups[1].Value -replace '\s+', ' ')
-                Write-Ev 3 'drivers' ("ניסיון {0}: הקטלוג החזיר דף לא צפוי (HTTP {1}, '{2}', {3:N0} בתים)" -f $try, [int]$r.StatusCode, $title, $c.Length) 'warn'
-                Start-Sleep -Seconds (5 * $try)
+                Write-Ev 3 'drivers' ("ניסיון {0}: הקטלוג החזיר דף ריק או לא צפוי (HTTP {1}, '{2}', {3:N0} בתים)" -f $try, [int]$r.StatusCode, $title, $c.Length) 'warn'
+                if ($try -lt 3) { $w = @(20, 60)[$try - 1]; Write-Ev 2 'drivers' "הקטלוג מגביל בקשות — ממתין $w שניות ומנסה שוב" 'warn'; Wait-Cancellable $w }
             }
         } catch {
+            if (Test-IsCancel $_) { throw }
             Write-Ev 3 'drivers' ("ניסיון $try נכשל: " + $_.Exception.Message) 'warn'
-            Start-Sleep -Seconds (5 * $try)
+            if ($try -lt 3) { Wait-Cancellable (5 * $try) }
         }
     }
     # Counted only here: a success resets it, so three failed lookups IN A ROW stop the provider with one clear message.
     if (-not $html) { $script:CatFailures++; $script:CatLastFailed = $true; return ,$rows }
     $script:CatFailures = 0
-    $rowRx  = [regex]'(?s)<tr id="([0-9a-fA-F-]{36})_R\d+">(.*?)</tr>'
+    $rowRx  = [regex]'(?s)<tr\b[^>]*\bid="([0-9a-fA-F-]{36})_R\d+"[^>]*>(.*?)</tr>'   # rows now carry a style attribute too
     $cellRx = [regex]'(?s)_C(\d+)_R\d+"[^>]*>(.*?)</td>'
     foreach ($m in $rowRx.Matches($html)) {
         $cells = @{}
@@ -745,7 +752,6 @@ function Search-Catalog([string]$Query) {
         })
     }
     $script:CatCache[$Query] = $rows
-    Start-Sleep -Milliseconds 250
     return ,$rows
 }
 
@@ -766,25 +772,31 @@ function Get-RowMinBuild([string]$Products) {
         elseif ($script:Win11Map.ContainsKey($tok)) { $b = $script:Win11Map[$tok] }
         if ($b) { $builds += $b }
     }
+    if ($builds.Count -eq 0 -and $Products -match 'Windows 10 and later') { return 10240 }   # firmware rows often say only this
     if ($builds.Count -eq 0) { return $null }
     return ($builds | Measure-Object -Minimum).Minimum
 }
 
 function Select-BestRow($Rows) {
-    $best = $null; $bestVer = $null; $bestBuild = 0
+    $best = $null; $bestVer = $null; $bestBuild = 0; $bestVs = ''
     foreach ($r in $Rows) {
         $minB = Get-RowMinBuild $r.Products
         if (-not $minB) { continue }                                   # server-only or unknown target
         if ($minB -gt $script:OsBuild) { continue }                    # built for a newer Windows
         $isArmRow = ("$($r.Title) $($r.Products)" -match 'ARM64')
         if ($isArmRow -ne $script:IsArm) { continue }
-        $v = $null
-        if (-not [version]::TryParse(($r.Version -replace '[^\d\.]', ''), [ref]$v)) { continue }
+        $v = $null; $vs = [string]$r.Version
+        if (-not [version]::TryParse(($vs -replace '[^\d\.]', ''), [ref]$v)) {
+            # Firmware rows often show "n/a": take the version from the title ("Lenovo Ltd. - Firmware - 41.8.2.0").
+            $tm = [regex]::Match([string]$r.Title, '(\d+(?:\.\d+){1,3})\)?\s*$')
+            if (-not $tm.Success -or -not [version]::TryParse($tm.Groups[1].Value, [ref]$v)) { continue }
+            $vs = $tm.Groups[1].Value
+        }
         $cmp = 1; if ($bestVer) { $cmp = $v.CompareTo($bestVer) }
-        if ($cmp -gt 0 -or ($cmp -eq 0 -and $minB -gt $bestBuild)) { $best = $r; $bestVer = $v; $bestBuild = $minB }
+        if ($cmp -gt 0 -or ($cmp -eq 0 -and $minB -gt $bestBuild)) { $best = $r; $bestVer = $v; $bestBuild = $minB; $bestVs = $vs }
     }
     if (-not $best) { return $null }
-    return [pscustomobject]@{ Row = $best; Version = $bestVer; VersionString = $best.Version; TargetBuild = $bestBuild }
+    return [pscustomobject]@{ Row = $best; Version = $bestVer; VersionString = $bestVs; TargetBuild = $bestBuild }
 }
 
 function Select-CatalogCandidates($Devs) {
@@ -819,9 +831,16 @@ function Get-SearchIds($D) {
 }
 
 function Find-CatalogDriver($D) {
+    $tried = @{}
     foreach ($id in (Get-SearchIds $D)) {
         Test-Cancel
-        $rows = Search-Catalog $id
+        # The catalog search cannot take {braces} (UEFI\RES_{GUID}&REV_x returns an empty page): search the bare GUID.
+        # Installing still requires the package's INF to name this device's full ID (Install-CatalogDriver).
+        $q = $id; $g = [regex]::Match($id, '\{([0-9A-Fa-f-]{36})\}')
+        if ($g.Success) { $q = $g.Groups[1].Value }
+        if ($tried.ContainsKey($q)) { continue }
+        $tried[$q] = 1
+        $rows = Search-Catalog $q
         # A failed lookup is NOT "no results": stop here instead of falling back to a less specific ID.
         if ($script:CatLastFailed) { return [pscustomobject]@{ Failed = $true } }
         Write-Ev 3 'drivers' ("{0}  →  {1} תוצאות" -f $id, $rows.Count)
