@@ -1283,6 +1283,7 @@ function Run-WindowsUpdate($P) {
         if ($Mode -ne 'Update') { continue }
 
         Ensure-RestorePoint
+        $fwInstallStarted = $false
         try {
             if (-not $u.EulaAccepted) { $u.AcceptEula() }
             $coll = New-Object -ComObject Microsoft.Update.UpdateColl; [void]$coll.Add($u)
@@ -1299,6 +1300,7 @@ function Run-WindowsUpdate($P) {
             try { $inst.AllowSourcePrompts = $false } catch { }
             $waited = 0; while ($inst.IsBusy -and $waited -lt 600) { Start-Sleep -Seconds 5; $waited += 5 }
             $inst.Updates = $coll
+            $fwInstallStarted = $isFwUpd
             $ir = Invoke-WuaJob 'install' $inst $it $u.Title 180; $r0 = $ir.GetUpdateResult(0)
             Write-Ev 3 'windowsupdate' ("Install ResultCode={0} HResult=0x{1:X8} Reboot={2}" -f $r0.ResultCode, $r0.HResult, $ir.RebootRequired)
             switch ([int]$r0.ResultCode) {
@@ -1309,7 +1311,11 @@ function Run-WindowsUpdate($P) {
                 3       { if ($isFwUpd) { $script:FwStaged = $true }; Set-Entry $it 'reboot' 'הותקן עם אזהרות' }
                 default { Set-Entry $it 'failed' ("נכשל: ResultCode {0}, HResult 0x{1:X8}" -f $r0.ResultCode, $r0.HResult); if ($isFwUpd) { Resume-BitLockerIfOurs } }
             }
-        } catch { if ($isFwUpd) { Resume-BitLockerIfOurs }; if (Test-IsCancel $_) { throw }; Set-Entry $it 'failed' $_.Exception.Message }
+        } catch {
+            # Firmware whose install had started may already be staged: then BitLocker stays suspended for that boot.
+            if ($isFwUpd) { if ($fwInstallStarted) { $script:FwStaged = $true } else { Resume-BitLockerIfOurs } }
+            if (Test-IsCancel $_) { throw }; Set-Entry $it 'failed' $_.Exception.Message
+        }
     }
 }
 
