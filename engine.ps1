@@ -716,7 +716,7 @@ $script:WuHwids = @{}   # hardware IDs Windows Update offered a driver for in th
 $script:CatLastFailed = $false
 # The catalog starts answering with an empty page after ~20 quick searches from one address (seen in a real run),
 # so searches are spaced out, and an empty page is retried after a long pause instead of a short one.
-$script:CatClock = $null; $script:CatGapMs = 1500
+$script:CatClock = $null; $script:CatGapMs = 1500; $script:CatEmptyQ = @{}
 function Wait-Cancellable([int]$Seconds) { for ($i = 0; $i -lt $Seconds; $i++) { Test-Cancel; Start-Sleep -Seconds 1 } }
 function Search-Catalog([string]$Query) {
     $script:CatLastFailed = $false
@@ -725,7 +725,10 @@ function Search-Catalog([string]$Query) {
     $html = $null
     for ($try = 1; $try -le 3 -and -not $html; $try++) {
         try {
-            if ($script:CatClock) { $el = [int]$script:CatClock.ElapsedMilliseconds; if ($el -lt $script:CatGapMs) { Start-Sleep -Milliseconds ($script:CatGapMs - $el) } }
+            if ($script:CatClock) {
+                $ms = $script:CatGapMs - [int]$script:CatClock.ElapsedMilliseconds
+                while ($ms -gt 0) { Test-Cancel; $step = [Math]::Min($ms, 1000); Start-Sleep -Milliseconds $step; $ms -= $step }
+            }
             $r = Invoke-Http ($script:CatBase + '/Search.aspx?q=' + [uri]::EscapeDataString($Query)) 'drivers'
             $script:CatClock = [Diagnostics.Stopwatch]::StartNew()
             $c = [string]$r.Content
@@ -735,8 +738,9 @@ function Search-Catalog([string]$Query) {
             else {
                 $title = ([regex]::Match($c, '(?is)<title>\s*(.*?)\s*</title>').Groups[1].Value -replace '\s+', ' ')
                 Write-Ev 3 'drivers' ("ניסיון {0}: הקטלוג החזיר דף ריק או לא צפוי (HTTP {1}, '{2}', {3:N0} תווים)" -f $try, [int]$r.StatusCode, $title, $c.Length) 'warn'
-                # Once throttled, stay slow for the rest of the run.
-                $script:CatGapMs = [Math]::Min($script:CatGapMs * 4, 30000)
+                # Two different queries answered with an empty page = throttling: stay slow for the rest of the run.
+                $script:CatEmptyQ[$Query] = 1
+                if ($script:CatEmptyQ.Count -ge 2) { $script:CatGapMs = [Math]::Min($script:CatGapMs * 4, 30000) }
                 if ($try -lt 3) { $w = @(20, 60)[$try - 1]; Write-Ev 2 'drivers' "הקטלוג החזיר דף ריק (כנראה הגבלת בקשות) — ממתין $w שניות ומנסה שוב" 'warn'; Wait-Cancellable $w }
             }
         } catch {
@@ -754,7 +758,6 @@ function Search-Catalog([string]$Query) {
     }
     # Counted only here: a success resets it, so three failed lookups IN A ROW stop the provider with one clear message.
     if (-not $html) { $script:CatFailures++; $script:CatLastFailed = $true; return ,$rows }
-    $script:CatFailures = 0
     $rowRx  = [regex]'(?s)<tr\b[^>]*\bid="([0-9a-fA-F-]{36})_R\d+"[^>]*>(.*?)</tr>'   # rows now carry a style attribute too
     $cellRx = [regex]'(?s)_C(\d+)_R\d+"[^>]*>(.*?)</td>'
     foreach ($m in $rowRx.Matches($html)) {
@@ -773,6 +776,7 @@ function Search-Catalog([string]$Query) {
         Write-Ev 1 'drivers' 'דף התוצאות של הקטלוג לא פוענח — ייתכן שמבנה הדף השתנה' 'err'
         $script:CatFailures++; $script:CatLastFailed = $true; return ,$rows
     }
+    $script:CatFailures = 0                                         # only a page that was really read counts as success
     $script:CatCache[$Query] = $rows
     return ,$rows
 }
@@ -817,6 +821,7 @@ function Select-BestRow($Rows, [string]$Installed = '') {
             if (-not $tm.Success -or -not [version]::TryParse($tm.Groups[1].Value, [ref]$v)) { continue }
             $vs = $tm.Groups[1].Value
         }
+        $v = ConvertTo-Ver4 $v.ToString()                               # '2.2.5' and '2.2.5.0' are the same row version
         $same = ($null -ne $line -and $v.Major -eq $line)
         if ($bestSame -and -not $same) { continue }
         $cmp = 1; if ($bestVer -and ($same -eq $bestSame)) { $cmp = $v.CompareTo($bestVer) }
@@ -992,11 +997,18 @@ function Install-CatalogDriver($D, $M, $It) {
         if ($infs.Count -eq 0) { Set-Entry $It 'failed' 'אין קובץ INF בחבילה'; return }
 
         # The package must explicitly list one of this device's IDs (at least as specific as today's match).
-        $accept = @(Get-SearchIds $D); $hit = $null; $hitTxt = ''; $hitInf = ''
+        # Among the INFs that name this device, prefer the one of the device's own class; never an Extension INF
+        # (its own version line, often 1.0.x, says nothing about the function driver).
+        $accept = @(Get-SearchIds $D); $hit = $null; $hitTxt = ''; $hitInf = ''; $hitRank = 0
         foreach ($inf in $infs) {
             $txt = [IO.File]::ReadAllText($inf.FullName)
-            foreach ($id in $accept) { if ($txt.IndexOf($id, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $hit = "$($inf.Name) ← $id"; $hitTxt = $txt; $hitInf = $inf.FullName; break } }
-            if ($hit) { break }
+            $idHit = $null
+            foreach ($id in $accept) { if ($txt.IndexOf($id, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $idHit = $id; break } }
+            if (-not $idHit) { continue }
+            $cls = Get-InfValue $txt 'Class'
+            if ($cls -ieq 'Extension') { Write-Ev 3 'drivers' ("$($inf.Name): INF מסוג Extension — לא נבחר"); continue }
+            $rank = 1; if ($D.Class -and $cls -ieq $D.Class) { $rank = 2 }
+            if ($rank -gt $hitRank) { $hit = "$($inf.Name) ← $idHit"; $hitTxt = $txt; $hitInf = $inf.FullName; $hitRank = $rank }
         }
         if (-not $hit) {
             $why = 'החבילה לא מיועדת במדויק לרכיב הזה — לא הותקנה'
@@ -1012,10 +1024,10 @@ function Install-CatalogDriver($D, $M, $It) {
         Write-Ev 3 'drivers' ("INF: DriverVer {0} · Provider '{1}' · מותקן {2} · '{3}'" -f $infVer, $infProv, $D.DriverVersion, $D.Provider)
         if (-not $isFw -and $D.DriverVersion) {
             $cv = Compare-Ver $infVer $D.DriverVersion
-            if ($null -eq $cv) { Set-Entry $It 'manual' "לא ניתן לקרוא את גרסת ה-INF ('$infVer') — לא הותקן"; return }
+            if ($null -eq $cv) { $why = "לא ניתן לקרוא את גרסת ה-INF ('$infVer') — לא הותקן"; Set-Entry $It 'manual' $why; Save-Decision $D $M 'manual' $why; return }
             if ($cv -le 0) { $why = "גרסת ה-INF ($infVer) אינה חדשה מהמותקנת"; Set-Entry $It 'current' $why; Save-Decision $D $M 'current' $why; return }
             $vi = ConvertTo-Ver4 $infVer; $vd = ConvertTo-Ver4 $D.DriverVersion
-            if ($vi.Major -ne $vd.Major) { $why = "קו מוצר אחר ($($D.DriverVersion) → $infVer) — לא מותקן אוטומטית"; Set-Entry $It 'manual' $why; Save-Decision $D $M 'manual' $why; return }
+            if ($vi.Major -ne $vd.Major) { $why = "קו מוצר אחר ($($D.DriverVersion) → $infVer) — לא מותקן אוטומטית"; Set-Entry $It 'info' $why; Save-Decision $D $M 'info' $why; return }
             if ($D.Provider -and (-not $infProv -or (Get-FirstWord $infProv) -ne (Get-FirstWord $D.Provider))) {
                 $why = "ספק אחר (INF: '$infProv', מותקן: '$($D.Provider)') — לא מותקן אוטומטית"; Set-Entry $It 'manual' $why; Save-Decision $D $M 'manual' $why; return
             }
@@ -1253,7 +1265,14 @@ function Run-WindowsUpdate($P) {
                 # firmware enabled, on AC power with enough battery, BitLocker suspended for the one boot that flashes it.
                 $isFwUpd = $true
                 $exDev = [string](Get-Setting 'excludeDevices')
-                if ($exDev -and [string]$u.DriverModel -match $exDev) { Set-Entry $it 'skipped' 'הוחרג בהגדרות (excludeDevices)'; continue }
+                if ($exDev) {
+                    if (-not $script:Devices) { $script:Devices = Get-DeviceInventory }
+                    $fwHw = [string]$u.DriverHardwareID
+                    $fwTargets = @($script:Devices | Where-Object { ($_.HardwareIds -contains $fwHw) -or ($_.CompatibleIds -contains $fwHw) })
+                    if ([string]$u.DriverModel -match $exDev -or @($fwTargets | Where-Object { $_.Name -match $exDev }).Count -gt 0) {
+                        Set-Entry $it 'skipped' 'הוחרג בהגדרות (excludeDevices)'; continue
+                    }
+                }
                 $gate = Test-FirmwareGate
                 if ($gate) { Set-Entry $it 'manual' $gate; Write-Ev 2 'windowsupdate' ($u.Title + ': ' + $gate) 'warn'; continue }
             } else {
@@ -1262,7 +1281,6 @@ function Run-WindowsUpdate($P) {
             }
         }
         if ($Mode -ne 'Update') { continue }
-        if ($isFwUpd) { Ensure-BitLockerSuspended }
 
         Ensure-RestorePoint
         try {
@@ -1275,6 +1293,7 @@ function Run-WindowsUpdate($P) {
                 Write-Ev 3 'windowsupdate' ("Download ResultCode={0} HResult=0x{1:X8}" -f $dr.ResultCode, $dr.HResult)
                 if ([int]$dr.ResultCode -notin 2, 3) { Set-Entry $it 'failed' ("ההורדה נכשלה: HResult 0x{0:X8}" -f $dr.HResult); continue }
             }
+            if ($isFwUpd) { Ensure-BitLockerSuspended }    # only now: the download succeeded, the install is next
             Set-Entry $it 'installing'; Set-Current ('מתקין: ' + $u.Title)
             $inst = $session.CreateUpdateInstaller()
             try { $inst.AllowSourcePrompts = $false } catch { }
@@ -1320,7 +1339,7 @@ function Run-Drivers($P) {
         Set-Current ('בודק: ' + $d.Name)
         Write-Ev 3 'drivers' ("— {0} | {1} | {2} | match={3}" -f $d.Name, $d.DriverVersion, $d.Provider, $d.MatchingId) 'step'
         $m = Find-CatalogDriver $d
-        if ($m -and $m.Failed) { Set-Entry $it 'skipped' 'הבדיקה בקטלוג נכשלה (רשת?) — תיבדק בריצה הבאה'; continue }
+        if ($m -and $m.Failed) { Set-Entry $it 'skipped' 'הבדיקה בקטלוג לא הצליחה (רשת, הגבלת בקשות או דף לא מוכר) — תיבדק בריצה הבאה'; continue }
         if (-not $m) { Set-Entry $it 'current' 'אין גרסה מתאימה בקטלוג'; continue }
         # Firmware devices mostly carry Microsoft's generic driver version: the running firmware (ESRT) decides, at install.
         $cmp = 1; if ($d.DriverVersion -and $d.InstanceId -notlike 'UEFI\RES_*') { $cmp = Compare-Ver $m.VersionString $d.DriverVersion }
@@ -1329,7 +1348,7 @@ function Run-Drivers($P) {
         if ($d.DriverVersion -and $d.InstanceId -notlike 'UEFI\RES_*') {
             $vc = ConvertTo-Ver4 $m.VersionString; $vd = ConvertTo-Ver4 $d.DriverVersion
             if ($vc -and $vd -and $vc.Major -ne $vd.Major) {
-                Set-Entry $it 'manual' ("בקטלוג רק גרסה מקו מוצר אחר ({0}) — לא מותקנת אוטומטית" -f $m.VersionString) $m.VersionString; continue
+                Set-Entry $it 'info' ("בקטלוג רק גרסה מקו מוצר אחר ({0}) — לא מותקנת אוטומטית" -f $m.VersionString) $m.VersionString; continue
             }
         }
         $dec = Get-Decision $d $m
@@ -2448,6 +2467,8 @@ catch {
 }
 finally {
     Restore-Gallery
+    # Safety net: never leave BitLocker suspended when no firmware was (or may have been) staged in this run.
+    if ($script:BlOurs -and -not $script:FwStaged) { Resume-BitLockerIfOurs }
     if ($script:TmpDir) { Remove-Item -Path (Join-Path $script:TmpDir '*') -Recurse -Force -ErrorAction SilentlyContinue }
     if ($script:Awake) { try { [void][UpdateHub.Power]::SetThreadExecutionState([uint32]2147483648) } catch { } }   # ES_CONTINUOUS only
     foreach ($p in $script:State.providers) {
