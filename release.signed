@@ -1,30 +1,30 @@
-BRr3qWmKV+GC3N0XgQl43kLBDoKhYraO60wTSq5iV/akd+DSZ+Z8I3nVemMHm7B0L6lXUz6r77X6DNDLe8km/AlNaRTRvrcloUV/1FkhVDRyQe4IHTQJ8B+9P10Ik7qB5fUeYDei/LRVw8GWZtXeKCos3SmcWtDMjkSPZyblJ87J9Z+UEWifQosTYr2xiOFdpqKy82y7XPii4F13p+tKkk72/f0MBJr/x78tQ4ITs0Ek6J320Z1HfUZ9V8ZRw7d+1WiCj3/ux209P13p5iQb7c1cG2DD/qyIG9OF3QzJ/gze7PRSLXs19USKU4rHZ295RRAYiBGv87XERbaYMv9DpohBoTXbhkQikYd/8xPSqsMT6jIP2OgDA6afvJbc/PvC72X6tolaP8TMPiM2tlv98pIZSi3L7sd4JUmL0b6zmHIQ/6HvhWY2m6V6enVpWRAHZDKz2nSiYImIoeljdZw2cxrk+sVfss2jTBpd8iGIh7hudWAihl2Vyq9I175iU+a8
+CrrutNG0aqiKKN3PlQWdVPg76Z7CrH3vQiu0GAjunmoKo/PfCdfxSM0svf2745jWvrUKwDG2dDzoWl/SfwB+pj1bbqE8fk69Lu+dlkVSlm8pBX20miOjGRAY2j9CytCqf/W6y63OwprZa1b5ksIDxEyFKU1QtxGqNRvxhkB+U3oc7ie4KMvl/IFswPbhfl5pSbZsiD1K1yAk/EP942FXyi1hYmfQzwqVfQe6Xy1Uw8yB8l2dgwKzwYarwn2BIK4jHqp/jqNnu2f42wTp2m/YxQV85QSlxnkXD2cC+/Z6wZj0UcBzMTXvaIzcQtx/NEk+WCZZVvEImzkPhtbP85fWUt1ca3zqc1Al8aJN6zbVHqrgd6OH8RHqrgXHxM0SfYtSEojstmoicHlH0ks2lvOoS0Ioo9/eykY8TaJozh/6TyA1ewIHTXbN+J/bHtcwKZF53ZS6xtzxXuDF8VP0xJe8oHrUX6EzcfLIYQ6Z8yojOSkVNusnsAKkYqocfHhpTE71
 {
   "app": "UpdateHub",
-  "version": "1.7",
-  "tag": "v1.7",
+  "version": "1.7.1",
+  "tag": "v1.7.1",
   "released": "2026-12-13",
-  "notes": "דרייברים מ-Windows Update ומקטלוג Microsoft מותקנים שוב (רק אותו ספק ואותו קו מוצר, חתימת Microsoft); קושחה רק דרך Windows Update; בדיקת הקטלוג ממשיכה בריצה הבאה מהרכיבים שלא נבדקו.",
+  "notes": "פתיחה חדשה של הדף מתחילה נקייה: תוצאות הריצה הקודמת לא מוצגות כאילו נבדקו עכשיו (זמינות בלחיצה ובהיסטוריה).",
   "files": [
     {
       "name": "engine.ps1",
-      "size": 182168,
-      "sha256": "4d48513512a6195df8a97d5d4e0c297857fe236ae8dcd85d4f8956647adb5db0"
+      "size": 182170,
+      "sha256": "a7adb1cd25b3dbbf6d7518bb6f7e83763fec3020f221f344b9a808d9625c3bf7"
     },
     {
       "name": "server.ps1",
-      "size": 39352,
-      "sha256": "147447c00c19ed6b93e97ec2adc7febe229d4abc1c970e4b573e04727d7c4d8c"
+      "size": 39354,
+      "sha256": "042509c20a095de70b4f5ff3ae8de6364c837c4e12fe704dd1d19c449b9a7f55"
     },
     {
       "name": "updater.html",
-      "size": 40400,
-      "sha256": "8d9f12425106d49f099c5574dadc3f0bde7e87d6d5189cdddd6d90fcda2d7dc0"
+      "size": 42116,
+      "sha256": "57237c0209bc5a4e2ee2032be2e01f58a723de9c539b0ac4dfa3189974bb6a5b"
     },
     {
       "name": "README.txt",
-      "size": 19757,
-      "sha256": "423e192318d77465eed01a0ec9bd2d021b913e18f454b8b55ecbc95781732b24"
+      "size": 20131,
+      "sha256": "da48b40fc0a7cdad815a58233a7ef1cee99ca4ca9f5ebcbc9790f297ca457912"
     },
     {
       "name": "run.bat",
