@@ -856,20 +856,43 @@ function Select-CatalogCandidates($Devs) {
 }
 
 # Catalog rotation: when the catalog throttles, the 15-minute budget ends the run before every device was searched.
-# The last successful search of each device is kept, and each run searches the never/longest-unchecked devices first,
-# so "the rest will be checked in the next run" is true: successive runs cover every candidate.
+# Per device we keep a = last search (UTC; '' = goes first), f = failed searches in a row, p = runs in a row with an update
+# waiting. Each run searches the '' and oldest first, so "the rest will be checked in the next run" is true.
+# The map only changes the ORDER of the search: what may be installed is decided by the same checks as before.
 function Get-CatKey($D) { return ([string]$D.HardwareIds[0]).ToUpperInvariant() }
+function Get-CatNow { return [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') }
 function Read-CatChecked {
     $m = @{}
     $p = Join-Path $DataDir 'catalog-checked.json'
     if (Test-Path -LiteralPath $p) {
-        try { $o = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-              foreach ($pr in $o.PSObject.Properties) { $m[$pr.Name] = [string]$pr.Value } } catch { }
+        try {
+            $o = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+            $max = [datetime]::UtcNow.AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ')
+            foreach ($pr in $o.PSObject.Properties) {
+                $a = [string]$pr.Value.a; $f = 0; $pn = 0
+                [void][int]::TryParse([string]$pr.Value.f, [ref]$f); [void][int]::TryParse([string]$pr.Value.p, [ref]$pn)
+                # Unreadable or in the future (clock moved back, edited file): treat as never searched.
+                if ($a -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$' -or [string]::CompareOrdinal($a, $max) -gt 0) { $a = '' }
+                $m[$pr.Name] = @{ a = $a; f = [Math]::Min([Math]::Max($f, 0), 99); p = [Math]::Min([Math]::Max($pn, 0), 99) }
+            }
+        } catch { }
     }
     return $m
 }
-function Save-CatChecked($Map) {
-    try { [IO.File]::WriteAllText((Join-Path $DataDir 'catalog-checked.json'), ($Map | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false))) } catch { }
+function Set-CatMark($Map, $D, [string]$Outcome, [int]$PrevPending = 0) {
+    $k = Get-CatKey $D; $c = $Map[$k]; $now = Get-CatNow
+    $a = ''; $f = 0; $pn = 0
+    if ($c) { $a = [string]$c.a; $f = [int]$c.f; $pn = [int]$c.p }
+    switch ($Outcome) {
+        'ok'      { $Map[$k] = @{ a = $now; f = 0; p = 0 } }
+        # A search that keeps failing must not sit at the head of every run (and reach the 3-failures stop before any
+        # other device is searched): after 2 failures in a row the device goes to the back of the rotation.
+        'failed'  { $f++; if ($f -ge 2) { $a = $now }; $Map[$k] = @{ a = $a; f = $f; p = $pn } }
+        # An update is waiting (Scan) or its install did not finish: first again next run, for at most 3 runs in a row.
+        # PrevPending is the count from the start of this run: Run-Drivers marks 'ok' right after the search, which resets p.
+        'pending' { $pn = $PrevPending + 1; $a = ''; if ($pn -gt 3) { $a = $now }; $Map[$k] = @{ a = $a; f = 0; p = $pn } }
+    }
+    try { Write-AtomicText (Join-Path $DataDir 'catalog-checked.json') ($Map | ConvertTo-Json -Compress -Depth 3) } catch { }
 }
 
 # IDs we are allowed to search/install against: never less specific than what the current driver matched.
@@ -1344,14 +1367,16 @@ function Run-Drivers($P) {
         $script:Devices = Get-DeviceInventory
     }
     $cands = Select-CatalogCandidates $script:Devices
-    # Never-checked devices first, then the longest-unchecked; ties keep the inventory order. Devices that are gone are dropped.
+    # Never-searched devices first, then the longest-unsearched; ties keep the inventory order. Devices that are gone are dropped.
     $seenAt = Read-CatChecked; $checked = @{}
     foreach ($d in $cands) { $k = Get-CatKey $d; if ($seenAt.ContainsKey($k)) { $checked[$k] = $seenAt[$k] } }
     $i = 0
-    $cands = @($cands | ForEach-Object { [pscustomobject]@{ D = $_; Last = [string]$checked[(Get-CatKey $_)]; I = $i++ } } |
+    $cands = @($cands | ForEach-Object { $c = $checked[(Get-CatKey $_)]; $last = ''; if ($c) { $last = [string]$c.a }
+                                         [pscustomobject]@{ D = $_; Last = $last; I = $i++ } } |
                Sort-Object Last, I | ForEach-Object { $_.D })
+    $first = @($cands | Where-Object { $c = $checked[(Get-CatKey $_)]; -not $c -or -not $c.a }).Count
     Write-Ev 2 'drivers' ("נבדקים {0} רכיבים בקטלוג Microsoft (מתוך {1})" -f $cands.Count, $script:Devices.Count)
-    Write-Ev 3 'drivers' ("סדר הבדיקה: {0} שעוד לא נבדקו קודם, אחריהם לפי הבדיקה הישנה ביותר" -f ($cands.Count - $checked.Count))
+    Write-Ev 3 'drivers' ("סדר הבדיקה: קודם {0} רכיבים שלא נבדקו עדיין או שמחכה להם עדכון, אחריהם לפי הבדיקה הישנה ביותר" -f $first)
     $budget = [Diagnostics.Stopwatch]::StartNew(); $done = 0
     foreach ($d in $cands) {
         Test-Cancel
@@ -1369,8 +1394,8 @@ function Run-Drivers($P) {
         Set-Current ('בודק: ' + $d.Name)
         Write-Ev 3 'drivers' ("— {0} | {1} | {2} | match={3}" -f $d.Name, $d.DriverVersion, $d.Provider, $d.MatchingId) 'step'
         $m = Find-CatalogDriver $d
-        if ($m -and $m.Failed) { Set-Entry $it 'skipped' 'הבדיקה בקטלוג לא הצליחה (רשת, הגבלת בקשות או דף לא מוכר) — תיבדק בריצה הבאה'; continue }
-        $checked[(Get-CatKey $d)] = (Get-Date).ToString('s'); Save-CatChecked $checked
+        if ($m -and $m.Failed) { Set-CatMark $checked $d 'failed'; Set-Entry $it 'skipped' 'הבדיקה בקטלוג לא הצליחה (רשת, הגבלת בקשות או דף לא מוכר) — תיבדק בריצה הבאה'; continue }
+        Set-CatMark $checked $d 'ok'
         if (-not $m) { Set-Entry $it 'current' 'אין גרסה מתאימה בקטלוג'; continue }
         # Firmware devices mostly carry Microsoft's generic driver version: the running firmware (ESRT) decides, at install.
         $cmp = 1; if ($d.DriverVersion -and $d.InstanceId -notlike 'UEFI\RES_*') { $cmp = Compare-Ver $m.VersionString $d.DriverVersion }
@@ -1384,8 +1409,8 @@ function Run-Drivers($P) {
         }
         $dec = Get-Decision $d $m
         if ($dec) { Set-Entry $it ([string]$dec.status) ("{0} (נבדק {1})" -f $dec.reason, $dec.at) $m.VersionString; continue }
-        # An update is waiting (or its install may fail): keep this device at the front of the next run's order.
-        [void]$checked.Remove((Get-CatKey $d)); Save-CatChecked $checked
+        $prev = $seenAt[(Get-CatKey $d)]; $pp = 0; if ($prev) { $pp = [int]$prev.p }
+        Set-CatMark $checked $d 'pending' $pp
         Set-Entry $it 'available' $m.Row.Title $m.VersionString
         Write-Ev 2 'drivers' ("{0}: {1} → {2}" -f $d.Name, $inst, $m.VersionString)
         if ($Mode -eq 'Update') { Install-CatalogDriver $d $m $it }

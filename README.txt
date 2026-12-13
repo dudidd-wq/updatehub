@@ -122,6 +122,7 @@ C:\Program Files\UpdateHub\               - התוכנה (רק מנהל יכול
 C:\ProgramData\UpdateHub\state.json       - מצב הריצה הנוכחית/האחרונה (מה שהדף מציג)
 C:\ProgramData\UpdateHub\runs\<מזהה>\     - events.jsonl (היומן המלא) ו-summary.json; נשמרות 20 הריצות האחרונות
 C:\ProgramData\UpdateHub\decisions.json   - חבילות שנבדקו ונדחו (Windows העדיף דרייבר קיים / קושחה כבר חדשה)
+C:\ProgramData\UpdateHub\catalog-checked.json - מתי כל רכיב נבדק לאחרונה בקטלוג (קובע רק את סדר הבדיקה)
 C:\ProgramData\UpdateHub\selfupdate.json  - תוצאת הבדיקה האחרונה של גרסה חדשה ל-UpdateHub (והגרסה החדשה ביותר שנראתה)
 C:\ProgramData\UpdateHub\selfupdate-config.json - הבחירה אוטומטי / הודעה בלבד / כבוי
 C:\ProgramData\UpdateHub\selfupdate\     - גיבוי הגרסה הקודמת אחרי עדכון עצמי
