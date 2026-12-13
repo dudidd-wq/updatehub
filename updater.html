@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="updatehub-version" content="1.7">
+<meta name="updatehub-version" content="1.7.1">
 <title>מרכז העדכונים</title>
 <style>
 :root{
@@ -286,6 +286,7 @@ const ITEM = {
 };
 const PROV = { pending:'ממתין', running:'פועל', done:'הושלם', skipped:'דולג', failed:'נכשל' };
 const RUN  = { running:'פועל', completed:'הושלם', cancelled:'בוטל', failed:'נעצר', skipped:'דולג' };
+const RUN_F = { running:'פועלת', completed:'הושלמה', cancelled:'בוטלה', failed:'נעצרה', skipped:'דולגה' };   // "הסריקה ..."
 const TILES = [['updated','עודכנו','ok'],['reboot','ממתינים לאתחול','warn'],['available','זמינים','accent'],
                ['failed','נכשלו','err'],['manual','דורשים טיפול','warn'],['current','מעודכנים','okdim']];
 const DAYS = {Sunday:'ראשון',Monday:'שני',Tuesday:'שלישי',Wednesday:'רביעי',Thursday:'חמישי',Friday:'שישי',Saturday:'שבת'};
@@ -303,6 +304,10 @@ const userOpen = Object.create(null);           // provider id -> true/false set
 let lastProvJson = '', schedLoaded = false, histAt = 0, startingUntil = 0;
 let serverVersion = '', selfMode = '', restarted = false, killSwitch = false;
 const MODE = { Scan:'סריקה', Update:'עדכון', SelfUpdate:'עדכון הכלי' };
+/* A newly opened page starts clean: the last run's results are not shown as if they were just checked. They stay one
+   click away ("הצג") and in the history below. A run in progress, or one that starts while the page is open, shows live. */
+let hiddenRun = null, firstState = true;
+function view() { return state && hiddenRun && state.runId === hiddenRun ? null : state; }
 
 /* Keys: the server opens this page as /?k=<boot key>. That key is single use: the page swaps it at once for the
    session key (POST /api/session), removes it from the address bar, and keeps the session key only for this tab
@@ -344,11 +349,13 @@ async function poll() {
     const j = await api('/api/state');
     if (!('state' in j)) throw new Error(j.error || 'offline');
     online = true; engineRunning = !!j.engineRunning; state = j.state;
+    if (firstState) { firstState = false; if (state && !(state.status === 'running' && engineRunning)) hiddenRun = state.runId; }
     const nb = $('noticeBanner'); nb.textContent = j.notice || ''; nb.classList.toggle('show', !!j.notice);
     if (!schedLoaded && j.schedule) { applySchedule(j.schedule); schedLoaded = true; }
     else if (j.schedule) showScheduleNote(j.schedule);
     serverVersion = j.serverVersion || ''; renderSelf(j.selfUpdate || {});
-    if (state && state.runId !== runId) { runId = state.runId; nextSeq = 0; events = []; rebuildLog(); startingUntil = 0; }
+    const v = view();
+    if (v && v.runId !== runId) { runId = v.runId; nextSeq = 0; events = []; rebuildLog(); startingUntil = 0; }
     render();
     if (runId) await pullEvents();
     if (Date.now() - histAt > (engineRunning ? 15000 : 30000)) loadHistory();
@@ -368,14 +375,14 @@ async function pullEvents() {
 
 /* ── render ──────────────────────────────────────────────────────────────── */
 function render() {
-  const s = state;
+  const s = view(), hidden = !!(state && !s);
   const chip = $('runChip');
   if (!online) {
     chip.className = 'chip offline';
     chip.lastChild.textContent = restarted ? 'UpdateHub נפתח מחדש בלשונית חדשה — אפשר לסגור את זו'
       : authFailed ? 'פג תוקף הדף — פתח מקיצור הדרך UpdateHub' : 'השרת סגור — פתח מקיצור הדרך UpdateHub';
   } else if (!s) {
-    chip.className = 'chip'; chip.lastChild.textContent = 'לא בוצעה ריצה';
+    chip.className = 'chip'; chip.lastChild.textContent = hidden ? 'מוכן' : 'לא בוצעה ריצה';
   } else {
     let st = s.status;
     if (st === 'running' && !engineRunning) st = 'failed';   // engine died without finishing
@@ -390,10 +397,10 @@ function render() {
   $('btnCancel').hidden = !running;
   $('suNow').disabled = running || starting || !online || selfMode === 'off' || killSwitch;
 
-  if (s && s.machine && s.machine.model) {
-    const m = s.machine;
+  if (state && state.machine && state.machine.model) {
+    const m = state.machine;
     $('machine').textContent = `${m.manufacturer} ${m.model} · ${m.os} ${m.osVersion} · build ${m.osBuild}`;
-  } else if (!s) $('machine').textContent = 'לחץ "סריקה בלבד" כדי לראות מה זמין, או "עדכן הכל"';
+  } else if (!state) $('machine').textContent = 'לחץ "סריקה בלבד" כדי לראות מה זמין, או "עדכן הכל"';
 
   // hero
   const pct = s ? Math.max(0, Math.min(100, +s.progress || 0)) : 0;
@@ -402,31 +409,33 @@ function render() {
   const fill = $('fill'); fill.style.width = pct + '%';
   fill.className = 'fill' + (running ? ' run' : s && s.status === 'completed' ? ' done' : s && s.status !== 'running' && s.status !== 'skipped' ? ' bad' : '');
   let phase = 'לא בוצעה ריצה עדיין';
-  if (s) {
+  if (hidden) phase = starting ? 'מתחיל...' : 'מוכן. לחץ "סריקה בלבד" כדי לבדוק מה זמין עכשיו, או "עדכן הכל"';
+  else if (s) {
     const cur = (s.providers || []).find(p => p.status === 'running');
     if (running) phase = cur ? cur.title : 'מתחיל...';
     else if (s.status === 'running') phase = 'הריצה נקטעה (המנוע נסגר באמצע)';
-    else phase = (s.mode === 'Scan' ? 'הסריקה ' : s.mode === 'SelfUpdate' ? 'עדכון UpdateHub ' : 'העדכון ') + (own(RUN, s.status) || s.status);
+    else phase = s.mode === 'Scan' ? 'הסריקה ' + (own(RUN_F, s.status) || s.status)
+               : (s.mode === 'SelfUpdate' ? 'עדכון UpdateHub ' : 'העדכון ') + (own(RUN, s.status) || s.status);
   }
   $('phase').textContent = phase;
   $('current').textContent = running ? (s.current || '') : '';
   renderMeta();
 
   const c = (s && s.counts) || {};
-  const rb = $('rebootBanner'), nRb = c.reboot || 0;
-  if (s && s.rebootRequired && !running) {
-    const fw = (s.providers || []).some(p => (p.items || []).some(i => i.status === 'reboot' && /קושחה/.test(i.source || '')));
+  const rb = $('rebootBanner'), last = state, nRb = (last && last.counts && last.counts.reboot) || 0;   // a pending reboot stays true on a fresh page
+  if (last && last.rebootRequired && !running) {
+    const fw = (last.providers || []).some(p => (p.items || []).some(i => i.status === 'reboot' && /קושחה/.test(i.source || '')));
     rb.textContent = `נדרש אתחול כדי להשלים ${nRb || ''} עדכונים${fw ? ' (כולל קושחה — אל תנתק חשמל בזמן האתחול)' : ''}. שמור עבודה פתוחה ולחץ "אתחל עכשיו".`;
     rb.classList.add('show'); $('btnReboot').hidden = false;
   } else { rb.classList.remove('show'); $('btnReboot').hidden = true; }
 
   $('tiles').innerHTML = TILES.map(([k, l, cls]) =>
-    `<div class="tile ${cls}${c[k] ? '' : ' zero'}"><div class="n">${esc(c[k] || 0)}</div><div class="l">${l}</div></div>`).join('');
+    `<div class="tile ${cls}${c[k] ? '' : ' zero'}"><div class="n">${s ? esc(c[k] || 0) : '–'}</div><div class="l">${l}</div></div>`).join('');
 
   renderProviders();
 }
 function renderMeta() {
-  const s = state; if (!s) { $('meta').innerHTML = ''; return; }
+  const s = view(); if (!s) { $('meta').innerHTML = ''; return; }
   const start = new Date(s.startedAt), end = s.finishedAt ? new Date(s.finishedAt) : new Date();
   const parts = [`<span>התחלה <b>${esc(fmtRun(s.runId))}</b></span>`, `<span>משך <b>${fmtDur(end - start)}</b></span>`];
   if (s.scheduled) parts.push('<span>הופעל מתזמון</span>');
@@ -439,12 +448,17 @@ function shouldOpen(p) {
   return (p.items || []).some(i => ['failed','manual','reboot','available','updated','downloading','installing'].includes(i.status));
 }
 function renderProviders() {
-  const ps = (state && state.providers) || [];
-  const key = JSON.stringify(ps) + JSON.stringify(userOpen);
+  const v = view(), ps = (v && v.providers) || [];
+  const key = JSON.stringify(ps) + JSON.stringify(userOpen) + (v ? '' : hiddenRun || '');
   if (key === lastProvJson) return;
   lastProvJson = key;
   ps.forEach(p => provTitles[p.id] = p.title);
   syncProvFilter();
+  if (!v && state) {
+    $('plist').innerHTML = `<div class="empty">תוצאות הריצה הקודמת (${esc(own(MODE, state.mode) || 'עדכון')} · ${esc(fmtRun(state.runId))}) לא מוצגות, `+
+      `כדי שלא ייראו כמו בדיקה חדשה. <button class="btn sm" type="button" id="showLast">הצג אותן</button></div>`;
+    return;
+  }
   if (!ps.length) { $('plist').innerHTML = '<div class="empty">אין נתונים עדיין.</div>'; return; }
   $('plist').innerHTML = ps.map(p => {
     const items = p.items || [];
@@ -467,13 +481,18 @@ function renderProviders() {
   }).join('');
 }
 $('plist').addEventListener('click', e => {
+  if (e.target.closest('#showLast')) {
+    hiddenRun = null; lastProvJson = ''; runId = state ? state.runId : null; nextSeq = 0; events = []; rebuildLog(); render();
+    if (runId) pullEvents();
+    return;
+  }
   const h = e.target.closest('.phead'); if (!h) return;
   const el = h.parentElement, id = el.dataset.id;
   userOpen[id] = !el.classList.contains('open'); el.classList.toggle('open', userOpen[id]);
   lastProvJson = '';
 });
 $('expandAll').addEventListener('click', () => {
-  const ps = (state && state.providers) || [];
+  const v = view(), ps = (v && v.providers) || [];
   const anyClosed = ps.some(p => !shouldOpen(p));
   ps.forEach(p => userOpen[p.id] = anyClosed);
   $('expandAll').textContent = anyClosed ? 'סגור הכל' : 'פתח הכל';

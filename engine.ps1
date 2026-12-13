@@ -50,7 +50,7 @@ $script:SysDrive   = [IO.Path]::GetPathRoot($script:Sys32).TrimEnd('\')
 $pfRoot = [Environment]::GetFolderPath('ProgramFiles')
 $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
     $_ -and ($_.StartsWith($pfRoot, [StringComparison]::OrdinalIgnoreCase) -or $_.StartsWith($script:Sys32, [StringComparison]::OrdinalIgnoreCase)) }) -join ';')
-$script:AppVersion = '1.7'
+$script:AppVersion = '1.7.1'
 $script:UA         = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) UpdateHub/' + $script:AppVersion
 $script:MuService  = '7971f918-a847-4430-9279-4a52d1efe18d'   # Microsoft Update service ID
 $script:CatBase    = 'https://www.catalog.update.microsoft.com'
