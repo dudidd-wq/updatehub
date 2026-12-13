@@ -860,14 +860,14 @@ function Select-CatalogCandidates($Devs) {
 # waiting. Each run searches the '' and oldest first, so "the rest will be checked in the next run" is true.
 # The map only changes the ORDER of the search: what may be installed is decided by the same checks as before.
 function Get-CatKey($D) { return ([string]$D.HardwareIds[0]).ToUpperInvariant() }
-function Get-CatNow { return [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') }
+function Get-CatNow { return [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }   # ':' and the year must not follow regional settings
 function Read-CatChecked {
     $m = @{}
     $p = Join-Path $DataDir 'catalog-checked.json'
     if (Test-Path -LiteralPath $p) {
         try {
             $o = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-            $max = [datetime]::UtcNow.AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ')
+            $max = [datetime]::UtcNow.AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
             foreach ($pr in $o.PSObject.Properties) {
                 $a = [string]$pr.Value.a; $f = 0; $pn = 0
                 [void][int]::TryParse([string]$pr.Value.f, [ref]$f); [void][int]::TryParse([string]$pr.Value.p, [ref]$pn)
