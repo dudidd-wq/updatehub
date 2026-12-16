@@ -296,7 +296,7 @@ const store = { get(k,d){ try{ const v = localStorage.getItem(k); return v == nu
 
 let state = null, engineRunning = false, online = true;
 let runId = null, nextSeq = 0, events = [], provTitles = Object.create(null);
-let pollTimer = 0, polling = false, pulling = false, lastSeq = 0;   // one poll loop and one events request at a time
+let pollTimer = 0, polling = false, pollAgain = false, pulling = false, lastSeq = 0;   // one poll loop and one events request at a time
 const SHORT = { selfupdate:'UpdateHub', system:'מערכת', windowsupdate:'Windows Update', drivers:'דרייברים', nvidia:'NVIDIA', office:'Office',
   winget:'winget', store:'Store', powershell:'PowerShell', pip:'pip', vscode:'VS Code', wsl:'WSL',
   pkgmgr:'מנהלי חבילות', defender:'Defender', health:'תקינות' };
@@ -347,8 +347,8 @@ function fmtIso(s) { if (!s) return ''; const d = new Date(s); if (isNaN(d)) ret
 /* ── polling ─────────────────────────────────────────────────────────────── */
 function schedulePoll(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(poll, ms); }
 async function poll() {
-  if (polling) return;          // a second caller (e.g. right after "start") must not start a second loop
-  polling = true;
+  if (polling) { pollAgain = true; return; }   // a second caller (e.g. right after "start") must not start a second loop
+  polling = true; pollAgain = false;
   try {
     const j = await api('/api/state');
     if (!('state' in j)) throw new Error(j.error || 'offline');
@@ -367,7 +367,8 @@ async function poll() {
     online = false; render();
   } finally {
     polling = false;
-    schedulePoll(engineRunning ? 1000 : 3500);
+    const again = pollAgain; pollAgain = false;
+    schedulePoll(again ? 0 : (engineRunning ? 1000 : 3500));
   }
 }
 async function pullEvents() {

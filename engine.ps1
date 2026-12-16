@@ -1039,9 +1039,9 @@ function Install-CatalogDriver($D, $M, $It) {
         # The package must explicitly list one of this device's IDs (at least as specific as today's match).
         # Among the INFs that name this device, prefer the one of the device's own class; never an Extension INF
         # (its own version line, often 1.0.x, says nothing about the function driver).
-        $accept = @(Get-SearchIds $D); $hit = $null; $hitTxt = ''; $hitInf = ''; $hitRank = 0
+        $accept = @(Get-SearchIds $D); $hit = $null; $hitTxt = ''; $hitInf = ''; $hitRank = 0; $infTxt = @{}
         foreach ($inf in $infs) {
-            $txt = [IO.File]::ReadAllText($inf.FullName)
+            $txt = [IO.File]::ReadAllText($inf.FullName); $infTxt[$inf.FullName] = $txt
             $idHit = $null
             foreach ($id in $accept) { if ($txt.IndexOf($id, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $idHit = $id; break } }
             if (-not $idHit) { continue }
@@ -1056,31 +1056,6 @@ function Install-CatalogDriver($D, $M, $It) {
             Write-Ev 2 'drivers' ($D.Name + ': ה-INF לא מכיל את מזהה הרכיב, דילוג') 'warn'; return
         }
         Write-Ev 3 'drivers' ("התאמת INF: $hit") 'ok'
-
-        # A package that also carries drivers for OTHER devices of this computer is a set that works together
-        # (e.g. Intel USBIO: bridge + GPIO + I2C, which the camera depends on). Installing one of them alone leaves the
-        # set mixed and the others can stop working, so such a package is left to Windows Update / the maker's tool.
-        # Devices with the same IDs as this one (a second instance, an arm64 copy of the INF) are not "other devices".
-        $others = New-Object System.Collections.Generic.List[string]
-        foreach ($inf in $infs) {
-            if ($inf.FullName -eq $hitInf) { continue }
-            $txt2 = [IO.File]::ReadAllText($inf.FullName)
-            if ((Get-InfValue $txt2 'Class') -ieq 'Extension') { continue }
-            foreach ($o in $script:Devices) {
-                if ($o.InstanceId -eq $D.InstanceId) { continue }
-                $oIds = @(Get-SearchIds $o)
-                if (@($oIds | Where-Object { $accept -contains $_ }).Count) { continue }
-                foreach ($id in $oIds) {
-                    if ($id -and $txt2.IndexOf($id, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $others.Add([string]$o.Name); break }
-                }
-            }
-        }
-        if ($others.Count) {
-            $names = @($others | Select-Object -Unique)
-            $why = 'חבילה משותפת לכמה רכיבים שעובדים יחד (' + (($names | Select-Object -First 3) -join ', ') + ') — עדכון של רכיב אחד לבד עלול לשבש את האחרים, לא מותקנת אוטומטית'
-            Set-Entry $It 'info' $why; Save-Decision $D $M 'info' $why
-            Write-Ev 2 'drivers' ($D.Name + ': ' + $why) 'warn'; return
-        }
 
         # The INF itself decides, not the catalog's title: its own DriverVer must be newer, and for a device that has a
         # driver it must come from the same provider and the same product line (same major version).
@@ -1110,6 +1085,41 @@ function Install-CatalogDriver($D, $M, $It) {
             Write-Ev 3 'drivers' ("קושחה פעילה 0x{0:X8} ({1}) · בחבילה 0x{2:X8} · מינימום 0x{3:X8}" -f $run.Version, $run.Source, $pkgFw, $run.Lowest)
             if ($pkgFw -le $run.Version) { Set-Entry $It 'current' 'הקושחה הפעילה כבר בגרסה זו או חדשה יותר'; Save-Decision $D $M 'current' 'הקושחה הפעילה כבר בגרסה זו או חדשה יותר'; return }
             if ($run.Lowest -gt 0 -and $pkgFw -lt $run.Lowest) { Set-Entry $It 'skipped' 'החבילה מתחת לגרסה המינימלית שהקושחה מאפשרת'; return }
+        }
+
+        # A package that also carries drivers for OTHER devices of this computer is a set that works together
+        # (e.g. Intel USBIO: bridge + GPIO + I2C, which the camera depends on). Installing one of them alone leaves the
+        # set mixed and the others can stop working, so such a package is left to Windows Update / the maker's tool.
+        # Devices that the checked INF names itself are not "other devices": installing it updates them too.
+        $otherIds = New-Object System.Collections.Generic.List[object]
+        foreach ($o in $script:Devices) {
+            if ($o.InstanceId -eq $D.InstanceId) { continue }
+            $oIds = @(Get-SearchIds $o | Where-Object { $_ })
+            if (-not $oIds.Count) { continue }
+            if (@($oIds | Where-Object { $hitTxt.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count) { continue }
+            $otherIds.Add([pscustomobject]@{ Dev = $o; Ids = $oIds })
+        }
+        $names = New-Object System.Collections.Generic.List[string]; $setDevs = New-Object System.Collections.Generic.List[object]
+        foreach ($inf in $infs) {
+            if ($names.Count -ge 3) { break }
+            if ($inf.FullName -eq $hitInf) { continue }
+            $t2 = $infTxt[$inf.FullName]
+            if ((Get-InfValue $t2 'Class') -ieq 'Extension') { continue }
+            foreach ($od in $otherIds) {
+                $idx = $null
+                foreach ($id in $od.Ids) { if ($t2.IndexOf($id, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $idx = $id; break } }
+                if (-not $idx -or $names.Contains([string]$od.Dev.Name)) { continue }
+                $names.Add([string]$od.Dev.Name); $setDevs.Add($od.Dev)
+                Write-Ev 3 'drivers' ("חבילה משותפת: {0} ← {1} ({2})" -f $inf.Name, $idx, $od.Dev.Name)
+                if ($names.Count -ge 3) { break }
+            }
+        }
+        if ($names.Count) {
+            $why = 'חבילה משותפת לכמה רכיבים שעובדים יחד (' + ($names -join ', ') + ') — עדכון של רכיב אחד לבד עלול לשבש את האחרים, לא מותקנת אוטומטית'
+            $bad = @(@($D) + @($setDevs) | Where-Object { $_.Problem -and @(14, 22, 45) -notcontains [int]$_.Problem })
+            if ($bad.Count) { $why += ' · רכיב בסט לא עולה עכשיו: אם זה התחיל אחרי עדכון, החזר את הרכיב שעודכן לגרסה הקודמת (מנהל ההתקנים ← מאפיינים ← Driver ← Roll Back Driver)' }
+            Set-Entry $It 'info' $why; Save-Decision $D $M 'info' $why
+            Write-Ev 2 'drivers' ($D.Name + ': ' + $why) 'warn'; return
         }
 
         foreach ($cat in @(Get-ChildItem $x -Recurse -Filter *.cat -ErrorAction SilentlyContinue)) {
