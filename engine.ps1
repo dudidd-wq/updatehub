@@ -1000,10 +1000,23 @@ function Get-Decision($D, $M) {
     }
     return $script:Decisions[(Get-DecisionKey $D $M)]
 }
-function Save-Decision($D, $M, [string]$Status, [string]$Reason) {
+function Save-Decision($D, $M, [string]$Status, [string]$Reason, $Set = $null) {
     $null = Get-Decision $D $M
-    $script:Decisions[(Get-DecisionKey $D $M)] = [pscustomobject]@{ status = $Status; reason = $Reason; at = (Get-Date).ToString('yyyy-MM-dd') }
-    try { [IO.File]::WriteAllText((Join-Path $DataDir 'decisions.json'), ($script:Decisions | ConvertTo-Json -Depth 3 -Compress), (New-Object System.Text.UTF8Encoding($false))) } catch { }
+    $rec = [pscustomobject]@{ status = $Status; reason = $Reason; at = (Get-Date).ToString('yyyy-MM-dd') }
+    # A verdict about a shared package depends on the OTHER devices too: it lists them with their versions.
+    if ($Set) { $rec | Add-Member -NotePropertyName set -NotePropertyValue @($Set) }
+    $script:Decisions[(Get-DecisionKey $D $M)] = $rec
+    try { [IO.File]::WriteAllText((Join-Path $DataDir 'decisions.json'), ($script:Decisions | ConvertTo-Json -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false))) } catch { }
+}
+
+# A saved verdict about a shared package holds only while the other devices of the set keep the versions it saw.
+function Test-DecisionValid($Dec) {
+    if (-not $Dec.PSObject.Properties['set']) { return $true }
+    foreach ($e in @($Dec.set)) {
+        $o = $script:Devices | Where-Object { $_.InstanceId -eq [string]$e.i } | Select-Object -First 1
+        if (-not $o -or [string]$o.DriverVersion -ne [string]$e.v) { return $false }
+    }
+    return $true
 }
 
 function Install-CatalogDriver($D, $M, $It) {
@@ -1089,8 +1102,9 @@ function Install-CatalogDriver($D, $M, $It) {
 
         # A package that also carries drivers for OTHER devices of this computer is a set that works together
         # (e.g. Intel USBIO: bridge + GPIO + I2C, which the camera depends on). Installing one of them alone leaves the
-        # set mixed and the others can stop working, so such a package is left to Windows Update / the maker's tool.
-        # Devices that the checked INF names itself are not "other devices": installing it updates them too.
+        # set mixed and the others can stop working. Such a package is installed only when it COMPLETES the set (every
+        # other member already has the version this package carries for it); otherwise it is left to Windows Update /
+        # the maker's tool. Devices that the checked INF names itself are not "other devices": it updates them too.
         $otherIds = New-Object System.Collections.Generic.List[object]
         foreach ($o in $script:Devices) {
             if ($o.InstanceId -eq $D.InstanceId) { continue }
@@ -1099,27 +1113,36 @@ function Install-CatalogDriver($D, $M, $It) {
             if (@($oIds | Where-Object { $hitTxt.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count) { continue }
             $otherIds.Add([pscustomobject]@{ Dev = $o; Ids = $oIds })
         }
-        $names = New-Object System.Collections.Generic.List[string]; $setDevs = New-Object System.Collections.Generic.List[object]
+        $members = New-Object System.Collections.Generic.List[object]; $seenInst = @{}
         foreach ($inf in $infs) {
-            if ($names.Count -ge 3) { break }
             if ($inf.FullName -eq $hitInf) { continue }
             $t2 = $infTxt[$inf.FullName]
             if ((Get-InfValue $t2 'Class') -ieq 'Extension') { continue }
+            $v2 = ((Get-InfValue $t2 'DriverVer') -split ',')[-1].Trim()
             foreach ($od in $otherIds) {
+                if ($seenInst.ContainsKey($od.Dev.InstanceId)) { continue }
                 $idx = $null
                 foreach ($id in $od.Ids) { if ($t2.IndexOf($id, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $idx = $id; break } }
-                if (-not $idx -or $names.Contains([string]$od.Dev.Name)) { continue }
-                $names.Add([string]$od.Dev.Name); $setDevs.Add($od.Dev)
-                Write-Ev 3 'drivers' ("חבילה משותפת: {0} ← {1} ({2})" -f $inf.Name, $idx, $od.Dev.Name)
-                if ($names.Count -ge 3) { break }
+                if (-not $idx) { continue }
+                $seenInst[$od.Dev.InstanceId] = 1
+                $members.Add([pscustomobject]@{ Dev = $od.Dev; Ver = $v2 })
+                Write-Ev 3 'drivers' ("חבילה משותפת: {0} {1} ← {2} ({3}, מותקן {4})" -f $inf.Name, $v2, $idx, $od.Dev.Name, $od.Dev.DriverVersion)
             }
         }
-        if ($names.Count) {
-            $why = 'חבילה משותפת לכמה רכיבים שעובדים יחד (' + ($names -join ', ') + ') — עדכון של רכיב אחד לבד עלול לשבש את האחרים, לא מותקנת אוטומטית'
-            $bad = @(@($D) + @($setDevs) | Where-Object { $_.Problem -and @(14, 22, 45) -notcontains [int]$_.Problem })
-            if ($bad.Count) { $why += ' · רכיב בסט לא עולה עכשיו: אם זה התחיל אחרי עדכון, החזר את הרכיב שעודכן לגרסה הקודמת (מנהל ההתקנים ← מאפיינים ← Driver ← Roll Back Driver)' }
-            Set-Entry $It 'info' $why; Save-Decision $D $M 'info' $why
-            Write-Ev 2 'drivers' ($D.Name + ': ' + $why) 'warn'; return
+        if ($members.Count) {
+            $complete = $true
+            foreach ($mb in $members) { if ((Compare-Ver ([string]$mb.Dev.DriverVersion) $mb.Ver) -ne 0) { $complete = $false; break } }
+            if ($complete) {
+                Write-Ev 2 'drivers' ("{0}: חבילה משותפת — שאר הרכיבים כבר בגרסת החבילה, ההתקנה משלימה את הסט" -f $D.Name)
+            } else {
+                $names = @($members | ForEach-Object { [string]$_.Dev.Name } | Select-Object -Unique)
+                $why = 'חבילה משותפת לכמה רכיבים שעובדים יחד (' + (($names | Select-Object -First 3) -join ', ') + ') — עדכון של רכיב אחד לבד עלול לשבש את האחרים, לא מותקנת אוטומטית'
+                $bad = @(@($D) + @($members | ForEach-Object { $_.Dev }) | Where-Object { $_.Problem -and @(14, 22, 45) -notcontains [int]$_.Problem })
+                if ($bad.Count) { $why += ' · רכיב בסט לא עולה עכשיו (הסט מעורב): אפשר להחזיר לגרסה הקודמת את רכיבי הסט שעודכנו לאחרונה (מנהל ההתקנים ← Driver ← Roll Back Driver), או להתקין את הסט המלא מהכלי של היצרן' }
+                $set = @($members | ForEach-Object { [pscustomobject]@{ i = [string]$_.Dev.InstanceId; v = [string]$_.Dev.DriverVersion } })
+                Set-Entry $It 'info' $why; Save-Decision $D $M 'info' $why $set
+                Write-Ev 2 'drivers' ($D.Name + ': ' + $why) 'warn'; return
+            }
         }
 
         foreach ($cat in @(Get-ChildItem $x -Recurse -Filter *.cat -ErrorAction SilentlyContinue)) {
@@ -1443,7 +1466,7 @@ function Run-Drivers($P) {
             }
         }
         $dec = Get-Decision $d $m
-        if ($dec) { Set-Entry $it ([string]$dec.status) ("{0} (נבדק {1})" -f $dec.reason, $dec.at) $m.VersionString; continue }
+        if ($dec -and (Test-DecisionValid $dec)) { Set-Entry $it ([string]$dec.status) ("{0} (נבדק {1})" -f $dec.reason, $dec.at) $m.VersionString; continue }
         $prev = $seenAt[(Get-CatKey $d)]; $pp = 0; if ($prev) { $pp = [int]$prev.p }
         Set-CatMark $checked $d 'pending' $pp
         Set-Entry $it 'available' $m.Row.Title $m.VersionString
