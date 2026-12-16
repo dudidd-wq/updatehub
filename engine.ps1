@@ -1113,25 +1113,29 @@ function Install-CatalogDriver($D, $M, $It) {
             if (@($oIds | Where-Object { $hitTxt.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count) { continue }
             $otherIds.Add([pscustomobject]@{ Dev = $o; Ids = $oIds })
         }
-        $members = New-Object System.Collections.Generic.List[object]; $seenInst = @{}
+        $members = New-Object System.Collections.Generic.List[object]; $byInst = @{}
         foreach ($inf in $infs) {
             if ($inf.FullName -eq $hitInf) { continue }
             $t2 = $infTxt[$inf.FullName]
             if ((Get-InfValue $t2 'Class') -ieq 'Extension') { continue }
             $v2 = ((Get-InfValue $t2 'DriverVer') -split ',')[-1].Trim()
             foreach ($od in $otherIds) {
-                if ($seenInst.ContainsKey($od.Dev.InstanceId)) { continue }
                 $idx = $null
                 foreach ($id in $od.Ids) { if ($t2.IndexOf($id, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $idx = $id; break } }
                 if (-not $idx) { continue }
-                $seenInst[$od.Dev.InstanceId] = 1
-                $members.Add([pscustomobject]@{ Dev = $od.Dev; Ver = $v2 })
+                # Every INF of the package that names this member counts (Win10/Win11 folders can carry two versions).
+                $mb = $byInst[$od.Dev.InstanceId]
+                if (-not $mb) { $mb = [pscustomobject]@{ Dev = $od.Dev; Vers = [System.Collections.Generic.List[string]]::new() }; $byInst[$od.Dev.InstanceId] = $mb; $members.Add($mb) }
+                $mb.Vers.Add($v2)
                 Write-Ev 3 'drivers' ("חבילה משותפת: {0} {1} ← {2} ({3}, מותקן {4})" -f $inf.Name, $v2, $idx, $od.Dev.Name, $od.Dev.DriverVersion)
             }
         }
         if ($members.Count) {
             $complete = $true
-            foreach ($mb in $members) { if ((Compare-Ver ([string]$mb.Dev.DriverVersion) $mb.Ver) -ne 0) { $complete = $false; break } }
+            foreach ($mb in $members) {
+                foreach ($v in $mb.Vers) { if ((Compare-Ver ([string]$mb.Dev.DriverVersion) $v) -ne 0) { $complete = $false; break } }
+                if (-not $complete) { break }
+            }
             if ($complete) {
                 Write-Ev 2 'drivers' ("{0}: חבילה משותפת — שאר הרכיבים כבר בגרסת החבילה, ההתקנה משלימה את הסט" -f $D.Name)
             } else {
