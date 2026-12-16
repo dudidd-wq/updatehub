@@ -50,7 +50,7 @@ $script:SysDrive   = [IO.Path]::GetPathRoot($script:Sys32).TrimEnd('\')
 $pfRoot = [Environment]::GetFolderPath('ProgramFiles')
 $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
     $_ -and ($_.StartsWith($pfRoot, [StringComparison]::OrdinalIgnoreCase) -or $_.StartsWith($script:Sys32, [StringComparison]::OrdinalIgnoreCase)) }) -join ';')
-$script:AppVersion = '1.7.1'
+$script:AppVersion = '1.7.2'
 $script:UA         = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) UpdateHub/' + $script:AppVersion
 $script:MuService  = '7971f918-a847-4430-9279-4a52d1efe18d'   # Microsoft Update service ID
 $script:CatBase    = 'https://www.catalog.update.microsoft.com'
@@ -1057,6 +1057,31 @@ function Install-CatalogDriver($D, $M, $It) {
         }
         Write-Ev 3 'drivers' ("התאמת INF: $hit") 'ok'
 
+        # A package that also carries drivers for OTHER devices of this computer is a set that works together
+        # (e.g. Intel USBIO: bridge + GPIO + I2C, which the camera depends on). Installing one of them alone leaves the
+        # set mixed and the others can stop working, so such a package is left to Windows Update / the maker's tool.
+        # Devices with the same IDs as this one (a second instance, an arm64 copy of the INF) are not "other devices".
+        $others = New-Object System.Collections.Generic.List[string]
+        foreach ($inf in $infs) {
+            if ($inf.FullName -eq $hitInf) { continue }
+            $txt2 = [IO.File]::ReadAllText($inf.FullName)
+            if ((Get-InfValue $txt2 'Class') -ieq 'Extension') { continue }
+            foreach ($o in $script:Devices) {
+                if ($o.InstanceId -eq $D.InstanceId) { continue }
+                $oIds = @(Get-SearchIds $o)
+                if (@($oIds | Where-Object { $accept -contains $_ }).Count) { continue }
+                foreach ($id in $oIds) {
+                    if ($id -and $txt2.IndexOf($id, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $others.Add([string]$o.Name); break }
+                }
+            }
+        }
+        if ($others.Count) {
+            $names = @($others | Select-Object -Unique)
+            $why = 'חבילה משותפת לכמה רכיבים שעובדים יחד (' + (($names | Select-Object -First 3) -join ', ') + ') — עדכון של רכיב אחד לבד עלול לשבש את האחרים, לא מותקנת אוטומטית'
+            Set-Entry $It 'info' $why; Save-Decision $D $M 'info' $why
+            Write-Ev 2 'drivers' ($D.Name + ': ' + $why) 'warn'; return
+        }
+
         # The INF itself decides, not the catalog's title: its own DriverVer must be newer, and for a device that has a
         # driver it must come from the same provider and the same product line (same major version).
         $infVer = ((Get-InfValue $hitTxt 'DriverVer') -split ',')[-1].Trim()
@@ -1687,8 +1712,15 @@ function Run-PowerShell($P) {
             $name = $mod.Name -replace "'", "''"
             $ur = Invoke-External (Join-Path $PSHOME 'powershell.exe') ("-NoProfile -NonInteractive -Command `"[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; Update-Module -Name '$name' -Force -ErrorAction Stop -WarningAction SilentlyContinue`"") 'powershell' 900
             if ($ur.ExitCode -eq -2) { Set-Entry $it 'failed' 'חרג מ-15 דקות ונעצר'; continue }
-            $after = [string](Get-InstalledModule -Name $mod.Name -ErrorAction SilentlyContinue).Version
-            if ($after -eq [string]$online.Version) { Set-Entry $it 'updated' ("עודכן ל-$after") } else { Set-Entry $it 'failed' "הגרסה לא השתנתה ($after)" }
+            # PowerShellGet can throw while reading its own record of a module it has just updated ("Cannot convert
+            # null to type System.DateTime"): then the newest installed manifest decides.
+            $after = ''
+            try { $after = [string](Get-InstalledModule -Name $mod.Name -ErrorAction Stop).Version } catch { }
+            if ((Compare-Ver $after ([string]$online.Version)) -ne 0) {
+                $m2 = @(Get-Module -ListAvailable -Name $mod.Name -ErrorAction SilentlyContinue | Sort-Object Version -Descending) | Select-Object -First 1
+                if ($m2) { $after = [string]$m2.Version }
+            }
+            if ((Compare-Ver $after ([string]$online.Version)) -eq 0) { Set-Entry $it 'updated' ("עודכן ל-$after") } else { Set-Entry $it 'failed' "הגרסה לא השתנתה ($after)" }
         } catch { if (Test-IsCancel $_) { throw }; Set-Entry $it 'failed' $_.Exception.Message }
     }
     $stamp = Join-Path $DataDir 'help.stamp'

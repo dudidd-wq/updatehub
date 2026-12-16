@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="updatehub-version" content="1.7.1">
+<meta name="updatehub-version" content="1.7.2">
 <title>מרכז העדכונים</title>
 <style>
 :root{
@@ -296,6 +296,7 @@ const store = { get(k,d){ try{ const v = localStorage.getItem(k); return v == nu
 
 let state = null, engineRunning = false, online = true;
 let runId = null, nextSeq = 0, events = [], provTitles = Object.create(null);
+let pollTimer = 0, polling = false, pulling = false, lastSeq = 0;   // one poll loop and one events request at a time
 const SHORT = { selfupdate:'UpdateHub', system:'מערכת', windowsupdate:'Windows Update', drivers:'דרייברים', nvidia:'NVIDIA', office:'Office',
   winget:'winget', store:'Store', powershell:'PowerShell', pip:'pip', vscode:'VS Code', wsl:'WSL',
   pkgmgr:'מנהלי חבילות', defender:'Defender', health:'תקינות' };
@@ -344,7 +345,10 @@ function fmtIso(s) { if (!s) return ''; const d = new Date(s); if (isNaN(d)) ret
   return d.toLocaleString('he-IL', { weekday:'long', day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit' }); }
 
 /* ── polling ─────────────────────────────────────────────────────────────── */
+function schedulePoll(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(poll, ms); }
 async function poll() {
+  if (polling) return;          // a second caller (e.g. right after "start") must not start a second loop
+  polling = true;
   try {
     const j = await api('/api/state');
     if (!('state' in j)) throw new Error(j.error || 'offline');
@@ -355,22 +359,29 @@ async function poll() {
     else if (j.schedule) showScheduleNote(j.schedule);
     serverVersion = j.serverVersion || ''; renderSelf(j.selfUpdate || {});
     const v = view();
-    if (v && v.runId !== runId) { runId = v.runId; nextSeq = 0; events = []; rebuildLog(); startingUntil = 0; }
+    if (v && v.runId !== runId) { runId = v.runId; nextSeq = 0; lastSeq = 0; events = []; rebuildLog(); startingUntil = 0; }
     render();
     if (runId) await pullEvents();
     if (Date.now() - histAt > (engineRunning ? 15000 : 30000)) loadHistory();
   } catch (e) {
     online = false; render();
+  } finally {
+    polling = false;
+    schedulePoll(engineRunning ? 1000 : 3500);
   }
-  setTimeout(poll, engineRunning ? 1000 : 3500);
 }
 async function pullEvents() {
-  for (let i = 0; i < 6; i++) {
-    const j = await api(`/api/events?run=${encodeURIComponent(runId)}&after=${nextSeq}`);
-    if (!j.events || !j.events.length) break;
-    nextSeq = j.next; appendEvents(j.events);
-    if (j.events.length < 4000) break;
-  }
+  if (pulling) return;
+  pulling = true;
+  try {
+    for (let i = 0; i < 6; i++) {
+      const forRun = runId;
+      const j = await api(`/api/events?run=${encodeURIComponent(forRun)}&after=${nextSeq}`);
+      if (forRun !== runId || !j.events || !j.events.length) break;   // the run changed while this request was out
+      nextSeq = j.next; appendEvents(j.events);
+      if (j.events.length < 4000) break;
+    }
+  } finally { pulling = false; }
 }
 
 /* ── render ──────────────────────────────────────────────────────────────── */
@@ -482,7 +493,7 @@ function renderProviders() {
 }
 $('plist').addEventListener('click', e => {
   if (e.target.closest('#showLast')) {
-    hiddenRun = null; lastProvJson = ''; runId = state ? state.runId : null; nextSeq = 0; events = []; rebuildLog(); render();
+    hiddenRun = null; lastProvJson = ''; runId = state ? state.runId : null; nextSeq = 0; lastSeq = 0; events = []; rebuildLog(); render();
     if (runId) pullEvents();
     return;
   }
@@ -511,7 +522,10 @@ function appendEvents(list) {
   const box = $('logBox'), atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
   if (!events.length) box.innerHTML = '';
   const frag = document.createDocumentFragment();
-  for (const e of list) { events.push(e); if (passes(e)) frag.appendChild(lineEl(e)); }
+  for (const e of list) {
+    if (typeof e.s === 'number') { if (e.s <= lastSeq) continue; lastSeq = e.s; }   // never show the same line twice
+    events.push(e); if (passes(e)) frag.appendChild(lineEl(e));
+  }
   box.appendChild(frag);
   while (box.childElementCount > 6000) box.removeChild(box.firstChild);
   if ($('follow').checked || atBottom) box.scrollTop = box.scrollHeight;
@@ -551,7 +565,7 @@ async function startRun(mode) {
     toast(mode === 'scan' ? 'הסריקה התחילה' : mode === 'selfupdate' ? 'בודק גרסה חדשה של UpdateHub' : 'העדכון התחיל');
     engineRunning = true; startingUntil = Date.now() + 20000;    // no second start until the new run shows up
     $('btnUpdate').disabled = true; $('btnScan').disabled = true; $('suNow').disabled = true;
-    setTimeout(poll, 0);
+    schedulePoll(0);
   }
   else toast(j.error || 'לא ניתן להתחיל');
 }
