@@ -1,30 +1,30 @@
-CrrutNG0aqiKKN3PlQWdVPg76Z7CrH3vQiu0GAjunmoKo/PfCdfxSM0svf2745jWvrUKwDG2dDzoWl/SfwB+pj1bbqE8fk69Lu+dlkVSlm8pBX20miOjGRAY2j9CytCqf/W6y63OwprZa1b5ksIDxEyFKU1QtxGqNRvxhkB+U3oc7ie4KMvl/IFswPbhfl5pSbZsiD1K1yAk/EP942FXyi1hYmfQzwqVfQe6Xy1Uw8yB8l2dgwKzwYarwn2BIK4jHqp/jqNnu2f42wTp2m/YxQV85QSlxnkXD2cC+/Z6wZj0UcBzMTXvaIzcQtx/NEk+WCZZVvEImzkPhtbP85fWUt1ca3zqc1Al8aJN6zbVHqrgd6OH8RHqrgXHxM0SfYtSEojstmoicHlH0ks2lvOoS0Ioo9/eykY8TaJozh/6TyA1ewIHTXbN+J/bHtcwKZF53ZS6xtzxXuDF8VP0xJe8oHrUX6EzcfLIYQ6Z8yojOSkVNusnsAKkYqocfHhpTE71
+soV1h+Hff2j01yjj1GMQLQKMbBwgNWXb3RQ5YssvS3UgFKU/MDXHBB5xl1CYzMjll64h2DxOa7AnGWfE8Mz51Fj5ZAor2gsVjiRTqIgpJZB+Wlj0gwlV0wUvSUQlYIdCQmQDaDbTjg+rLSeAYfFTeJn/b7qbji+BPUI9BVhaFPW3QEcm5/f/te9HhKAUDpQIduD0GHfNyeSMDcBOtzt2LoVKRBK6o2G38ubuYSTf0b4O94J8yWE7jNWbZiCJKlq43gCGQmzyDQjbdBsTQk76Cwc/yQUc4OprASAHJecSAR2u+NlDqnFYbvSuYqEh0cwEzXobbtnHoUPtwKLa7urK6xUj95kT95PNz2gWAUX0R4oDmn2cwhtkiBphAxbkIzqsBgZOlIxxuLSWPgEoQGBzcbWtNwOpK91yuzLr/SPj/SJbmhAkHYIcYJozMSq1AKRmmTaVFuJ66a75CVsl2TS0V9ej6RpVaWHZjdAsl4zz6MhpXrfYh34TcFipYsScTdSm
 {
   "app": "UpdateHub",
-  "version": "1.7.1",
-  "tag": "v1.7.1",
-  "released": "2026-12-13",
-  "notes": "פתיחה חדשה של הדף מתחילה נקייה: תוצאות הריצה הקודמת לא מוצגות כאילו נבדקו עכשיו (זמינות בלחיצה ובהיסטוריה).",
+  "version": "1.7.2",
+  "tag": "v1.7.2",
+  "released": "2026-12-19",
+  "notes": "דרייברים מגיעים רק מ-Windows Update כברירת מחדל (הקטלוג כבוי - הוא החליף רכיבי מצלמה במחשב נייד); חבילה משותפת לא מותקנת חלקית; תיקוני יומן ומודולי PowerShell.",
   "files": [
     {
       "name": "engine.ps1",
-      "size": 182170,
-      "sha256": "a7adb1cd25b3dbbf6d7518bb6f7e83763fec3020f221f344b9a808d9625c3bf7"
+      "size": 194216,
+      "sha256": "5dfdefbbc566f7818dbd7e9bf55a4aa70751a4f89b31f71dbd6b7d801c071b71"
     },
     {
       "name": "server.ps1",
       "size": 39354,
-      "sha256": "042509c20a095de70b4f5ff3ae8de6364c837c4e12fe704dd1d19c449b9a7f55"
+      "sha256": "96b1a86f03f34c4b355a68622c9968b01538bf554986896c6d4cdf9d684a2f6b"
     },
     {
       "name": "updater.html",
-      "size": 42116,
-      "sha256": "57237c0209bc5a4e2ee2032be2e01f58a723de9c539b0ac4dfa3189974bb6a5b"
+      "size": 42948,
+      "sha256": "9c2eab613cb2bc2078d4652f642d04e05ed2809ad91d9a93c6ac7be43032f10c"
     },
     {
       "name": "README.txt",
-      "size": 20131,
-      "sha256": "da48b40fc0a7cdad815a58233a7ef1cee99ca4ca9f5ebcbc9790f297ca457912"
+      "size": 22318,
+      "sha256": "989002d13f5e638016c35d728c40cc76848a8124a78a1fd2971f51a17c65aa35"
     },
     {
       "name": "run.bat",
