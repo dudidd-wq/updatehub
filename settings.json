@@ -21,6 +21,7 @@
     "previewUpdates": true,
     "featureUpgrades": false,
     "firmware": true,
+    "driversFromCatalog": false,
     "firmwareFromCatalog": false,
     "firmwareRequireAC": true,
     "firmwareMinBattery": 40,
