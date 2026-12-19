@@ -86,7 +86,12 @@ function Import-Settings {
     }
 }
 function Get-Setting([string]$Name) {
-    if ($script:Settings -and ($script:Settings.PSObject.Properties.Name -contains $Name)) { return $script:Settings.$Name }
+    if ($script:Settings -and ($script:Settings.PSObject.Properties.Name -contains $Name)) {
+        $v = $script:Settings.$Name
+        # "false" written as a string must not count as on.
+        if ($v -is [string] -and $v -match '^\s*(true|false)\s*$') { return [bool]::Parse($Matches[1]) }
+        return $v
+    }
     return $script:Defaults[$Name]
 }
 function Test-ProviderEnabled([string]$Id) {
@@ -710,7 +715,7 @@ function Get-DeviceInventory {
 # ════════════════════════════════════════════════════════════════════════════
 #  Microsoft Update Catalog (drivers + UEFI firmware by Hardware ID)
 # ════════════════════════════════════════════════════════════════════════════
-$script:CatCache = @{}; $script:CatFailures = 0
+$script:CatCache = @{}; $script:CatFailures = 0; $script:CatHalt = $false
 $script:WuHwids = @{}   # hardware IDs Windows Update offered a driver for in this run
 
 # $script:CatLastFailed tells "the lookup failed" apart from "the catalog has nothing for this ID".
@@ -844,6 +849,7 @@ function Select-CatalogCandidates($Devs) {
         if (-not ($isFw -or $noDriver -or $vendorDrv)) { continue }    # inbox Microsoft drivers: Windows Update owns them
         # Firmware: Windows Update targets it to this computer model; the catalog only knows the GUID.
         if ($isFw -and -not (Get-Setting 'firmwareFromCatalog')) { continue }
+        if (-not $isFw -and -not (Get-Setting 'driversFromCatalog')) { continue }
         # Windows Update offered a driver for this device in this run: it decides (it knows the model and the ranking).
         if (@($d.HardwareIds + $d.CompatibleIds | Where-Object { $script:WuHwids.ContainsKey(([string]$_).ToUpperInvariant()) }).Count -gt 0) { continue }
         if ($d.Class -eq 'Display' -and $d.HardwareIds[0] -match 'VEN_10DE') { continue }   # NVIDIA → own provider
@@ -1021,6 +1027,7 @@ function Test-DecisionValid($Dec) {
 }
 
 function Install-CatalogDriver($D, $M, $It) {
+    if ($script:CatHalt) { Set-Entry $It 'skipped' 'התקנות מהקטלוג נעצרו בריצה זו אחרי שהתקנה קודמת שיבשה רכיב'; return }
     $isFw = $D.InstanceId -like 'UEFI\RES_*'
     if ($isFw) {
         $gate = Test-FirmwareGate
@@ -1159,9 +1166,12 @@ function Install-CatalogDriver($D, $M, $It) {
         }
 
         if ($isFw) { Ensure-BitLockerSuspended }
-        # Which devices work now: an install that makes another device fail is taken back at once (below).
+        # Which devices work now, and which driver packages exist: an install that makes a working device fail is taken
+        # back in the same run (below) - and only a package this install added is ever removed.
         $okBefore = @{}
         foreach ($pe in @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue)) { if ([int]$pe.ConfigManagerErrorCode -eq 0) { $okBefore[[string]$pe.PNPDeviceID] = 1 } }
+        $infDir = Join-Path ([Environment]::GetFolderPath('Windows')) 'INF'
+        $oemBefore = @{}; foreach ($f in @(Get-ChildItem $infDir -Filter 'oem*.inf' -ErrorAction SilentlyContinue)) { $oemBefore[$f.Name.ToLowerInvariant()] = 1 }
         Set-Entry $It 'installing' ('מתקין: ' + $M.Row.Title)
         Set-Current ('מתקין: ' + $D.Name)
         # Only the INF that was checked is installed — never the other INFs that happen to be in the package.
@@ -1172,27 +1182,49 @@ function Install-CatalogDriver($D, $M, $It) {
         $target = $infVer; if (-not (ConvertTo-Ver4 $target)) { $target = $M.VersionString }
         Write-Ev 3 'drivers' ("אימות: גרסה לפני {0} · אחרי {1} · יעד {2} · INF {3} → {4}" -f $D.DriverVersion, $newVer, $target, $D.Inf, $newInf)
         $applied = ((Compare-Ver $newVer $target) -eq 0)
-        if (-not $isFw -and $res.ExitCode -in 0, 3010) {
-            # A device that worked before and fails now (not "restart pending" 14, "disabled" 22, "not present" 45) means
-            # this driver broke something: remove the package just added, so Windows goes back to the previous driver.
+        if (-not $isFw -and ($res.ExitCode -in 0, 3010 -or ($newInf -and $newInf -ne $D.Inf))) {
+            # A device that worked before and still fails ~15 s later means this driver broke something. Codes that belong to
+            # a device being restarted or removed are not failures: 14 restart pending, 21 being removed, 22 disabled,
+            # 24 not there, 45 not present, 47 held for eject.
+            $ignore = @(0, 14, 21, 22, 24, 45, 47)
+            $failing = {
+                @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object {
+                    $okBefore.ContainsKey([string]$_.PNPDeviceID) -and $ignore -notcontains [int]$_.ConfigManagerErrorCode })
+            }
             Start-Sleep -Seconds 5
-            $broken = @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object {
-                $okBefore.ContainsKey([string]$_.PNPDeviceID) -and @(0, 14, 22, 45) -notcontains [int]$_.ConfigManagerErrorCode })
+            $first = @(& $failing)
+            $broken = @()
+            if ($first.Count) {
+                Wait-Cancellable 12
+                $ids = @{}; foreach ($b in $first) { $ids[[string]$b.PNPDeviceID] = 1 }
+                $broken = @(& $failing | Where-Object { $ids.ContainsKey([string]$_.PNPDeviceID) })
+            }
             if ($broken.Count) {
-                # The device's new INF names the package just added (language-independent); pnputil's text is the fallback.
-                $pub = ''; if ($newInf -match '^oem\d+\.inf$' -and $newInf -ne $D.Inf) { $pub = $newInf }
-                if (-not $pub) { $pub = ([regex]::Match([string]$res.StdOut, '(?i)Published Name:\s*(oem\d+\.inf)')).Groups[1].Value }
                 $names = (($broken | Select-Object -First 3 | ForEach-Object { "{0} (קוד {1})" -f $_.Name, $_.ConfigManagerErrorCode }) -join ', ')
                 Write-Ev 1 'drivers' ("{0}: אחרי ההתקנה הפסיקו לעבוד: {1}" -f $D.Name, $names) 'warn'
-                $back = $false
-                if ($pub) {
+                # Only a package that did not exist before this install is removed (language-independent: the INF folder).
+                $added = @(Get-ChildItem $infDir -Filter 'oem*.inf' -ErrorAction SilentlyContinue | Where-Object { -not $oemBefore.ContainsKey($_.Name.ToLowerInvariant()) })
+                $back = $false; $pub = ''
+                if ($added.Count -eq 1) {
+                    $pub = $added[0].Name
                     $rr = Invoke-External (Join-Path $script:Sys32 'pnputil.exe') ('/delete-driver ' + $pub + ' /uninstall') 'drivers' 300
                     $null = Invoke-External (Join-Path $script:Sys32 'pnputil.exe') '/scan-devices' 'drivers' 120
+                    if ($rr.ExitCode -eq 3010) { $script:State.rebootRequired = $true }
                     $back = ($rr.ExitCode -in 0, 3010)
                 }
-                $why = if ($back) { "הותקן ושיבש רכיבים אחרים ({0}) — הוסר מיד, הדרייבר הקודם חזר" -f $names } else { "הותקן ושיבש רכיבים אחרים ({0}) — ההסרה לא הצליחה: מנהל ההתקנים ← Driver ← Roll Back Driver" -f $names }
+                Start-Sleep -Seconds 3
+                $nowVer = [string](Get-PnpDeviceProperty -InstanceId $D.InstanceId -KeyName DEVPKEY_Device_DriverVersion -ErrorAction SilentlyContinue).Data
+                if ($back) {
+                    $why = "אחרי ההתקנה הפסיקו לעבוד: {0} — החבילה ({1}) הוסרה מיד; {2} עכשיו בגרסה {3}" -f $names, $pub, $D.Name, $(if ($nowVer) { $nowVer } else { 'ללא דרייבר' })
+                    if ($rr.ExitCode -eq 3010) { $why += ' · נדרש אתחול' }
+                } else {
+                    $why = "אחרי ההתקנה הפסיקו לעבוד: {0} — לא הוסר אוטומטית (לא זוהתה חבילה חדשה אחת): מנהל ההתקנים ← {1} ← Driver ← Roll Back Driver" -f $names, $D.Name
+                }
                 Set-Entry $It 'failed' $why
-                Save-Decision $D $M 'failed' $why
+                # Remembered as "skipped" so later runs neither retry it nor count it as a new failure.
+                Save-Decision $D $M 'skipped' $why
+                # A machine where an install just broke something gets no more catalog installs in this run.
+                $script:CatHalt = $true
                 return
             }
         }
@@ -1453,9 +1485,9 @@ function Run-Drivers($P) {
     # The Microsoft Update Catalog matches by hardware ID only. On an OEM laptop that can replace one member of a set the
     # maker validated together (the owner's ThinkPad lost its camera to Intel USBIO 41.4 drivers that Windows Update never
     # offered that model). Drivers come from Windows Update, which targets the computer model; the catalog is opt-in.
-    if (-not (Get-Setting 'driversFromCatalog')) {
+    if (-not (Get-Setting 'driversFromCatalog') -and -not (Get-Setting 'firmwareFromCatalog')) {
         $e = Add-Entry $P 'קטלוג Microsoft' 'קטלוג' '' '' 'info'
-        Set-Entry $e 'info' 'כבוי (driversFromCatalog) — דרייברים וקושחה מגיעים מ-Windows Update, שמתאים אותם לדגם המחשב'
+        Set-Entry $e 'info' 'כבוי (driversFromCatalog) — דרייברים מגיעים מ-Windows Update, שמתאים אותם לדגם המחשב'
         return
     }
     # Windows Update may have just replaced drivers: re-read versions so the catalog never re-installs what WU installed.
