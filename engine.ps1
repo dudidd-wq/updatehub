@@ -1795,10 +1795,25 @@ function Run-Store($P) {
 }
 
 function Run-PowerShell($P) {
-    $mods = @(Get-InstalledModule -ErrorAction SilentlyContinue)
+    $pf = [Environment]::GetFolderPath('ProgramFiles')
+    $mods = @()
+    try { $mods = @(Get-InstalledModule -ErrorAction Stop) }
+    catch {
+        # One damaged PowerShellGet record ("Cannot convert null to type System.DateTime") makes the whole list throw:
+        # read the AllUsers modules one by one and keep every one that can be read.
+        Write-Ev 2 'powershell' ('רשימת המודולים נכשלה, עובר מודול-מודול: ' + $_.Exception.Message) 'warn'
+        $root = Join-Path $pf 'WindowsPowerShell\Modules'
+        foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
+            if (-not (Get-ChildItem -LiteralPath $dir.FullName -Recurse -Filter 'PSGetModuleInfo.xml' -ErrorAction SilentlyContinue | Select-Object -First 1)) { continue }
+            try { $mods += @(Get-InstalledModule -Name $dir.Name -ErrorAction Stop) }
+            catch {
+                $lm = @(Get-Module -ListAvailable -Name $dir.Name -ErrorAction SilentlyContinue | Sort-Object Version -Descending) | Select-Object -First 1
+                if ($lm) { $mods += [pscustomobject]@{ Name = $dir.Name; Version = $lm.Version; InstalledLocation = $lm.ModuleBase } }
+            }
+        }
+    }
     Write-Ev 3 'powershell' ("{0} מודולים מותקנים מ-PSGallery" -f $mods.Count)
     if ($mods.Count -gt 0) { try { Initialize-Gallery } catch { Write-Ev 2 'powershell' ('PSGallery לא זמין: ' + $_.Exception.Message) 'warn'; $mods = @() } }
-    $pf = [Environment]::GetFolderPath('ProgramFiles')
     foreach ($mod in $mods) {
         Test-Cancel
         $it = Add-Entry $P $mod.Name 'PSGallery' ([string]$mod.Version)
