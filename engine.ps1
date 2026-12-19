@@ -1195,7 +1195,7 @@ function Install-CatalogDriver($D, $M, $It) {
             $first = @(& $failing)
             $broken = @()
             if ($first.Count) {
-                Wait-Cancellable 12
+                Start-Sleep -Seconds 12   # part of the install: Stop must not skip the rollback below
                 $ids = @{}; foreach ($b in $first) { $ids[[string]$b.PNPDeviceID] = 1 }
                 $broken = @(& $failing | Where-Object { $ids.ContainsKey([string]$_.PNPDeviceID) })
             }
